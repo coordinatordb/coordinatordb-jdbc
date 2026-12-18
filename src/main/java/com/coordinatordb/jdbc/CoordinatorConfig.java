@@ -1,0 +1,460 @@
+package com.coordinatordb.jdbc;
+
+import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.sql.DriverPropertyInfo;
+import java.sql.SQLException;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
+
+/**
+ * Immutable connection configuration parsed from a {@code jdbc:coordinatordb:} URL and JDBC {@link Properties}.
+ *
+ * <p>Supported URL forms:
+ * <ul>
+ *   <li>{@code jdbc:coordinatordb://[user[:password]@]host[:port][/database][?param=value&...]}</li>
+ *   <li>{@code jdbc:coordinatordb:http://[user[:password]@]host[:port][/database][?param=value&...]}</li>
+ *   <li>{@code jdbc:coordinatordb:https://[user[:password]@]host[:port][/database][?param=value&...]}</li>
+ * </ul>
+ */
+final class CoordinatorConfig {
+
+    static final String URL_PREFIX = "jdbc:coordinatordb:";
+    static final int DEFAULT_HTTP_PORT = 24702;
+    static final int DEFAULT_HTTPS_PORT = 443;
+    static final String DEFAULT_DATABASE = "default";
+    static final int DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+    static final int DEFAULT_SOCKET_TIMEOUT_MS = 0;
+
+    private final String scheme;
+    private final String host;
+    private final int port;
+    private final String database;
+    private final String user;
+    private final String password;
+    private final boolean ssl;
+    private final String sslCa;
+    private final boolean sslVerify;
+    private final int connectTimeoutMillis;
+    private final int socketTimeoutMillis;
+    private final boolean readOnly;
+    private final String pathPrefix;
+    private final String clientName;
+
+    private CoordinatorConfig(
+            String scheme,
+            String host,
+            int port,
+            String database,
+            String user,
+            String password,
+            boolean ssl,
+            String sslCa,
+            boolean sslVerify,
+            int connectTimeoutMillis,
+            int socketTimeoutMillis,
+            boolean readOnly,
+            String pathPrefix,
+            String clientName
+    ) {
+        this.scheme = scheme;
+        this.host = host;
+        this.port = port;
+        this.database = database;
+        this.user = user;
+        this.password = password;
+        this.ssl = ssl;
+        this.sslCa = sslCa;
+        this.sslVerify = sslVerify;
+        this.connectTimeoutMillis = connectTimeoutMillis;
+        this.socketTimeoutMillis = socketTimeoutMillis;
+        this.readOnly = readOnly;
+        this.pathPrefix = pathPrefix;
+        this.clientName = clientName;
+    }
+
+    static boolean acceptsUrl(String url) {
+        return url != null && url.toLowerCase(Locale.ROOT).startsWith(URL_PREFIX);
+    }
+
+    static CoordinatorConfig parse(String url, Properties info) throws SQLException {
+        if (!acceptsUrl(url)) {
+            throw CoordinatorExceptions.invalidArgument("Unsupported JDBC URL: " + url);
+        }
+
+        String remainder = url.substring(URL_PREFIX.length());
+        boolean explicitHttps = false;
+        String normalizedUriText;
+        if (remainder.startsWith("//")) {
+            normalizedUriText = "http:" + remainder;
+        } else if (remainder.toLowerCase(Locale.ROOT).startsWith("http://")) {
+            normalizedUriText = "http://" + remainder.substring(7);
+        } else if (remainder.toLowerCase(Locale.ROOT).startsWith("https://")) {
+            normalizedUriText = "https://" + remainder.substring(8);
+            explicitHttps = true;
+        } else {
+            throw CoordinatorExceptions.invalidArgument(
+                    "Invalid CoordinatorDB JDBC URL (expected jdbc:coordinatordb://host[:port][/database]): " + url
+            );
+        }
+
+        URI uri;
+        try {
+            uri = URI.create(normalizedUriText);
+        } catch (IllegalArgumentException e) {
+            throw new SQLException("Malformed CoordinatorDB JDBC URL: " + url, "08001", e);
+        }
+
+        String host = uri.getHost();
+        if (host == null || host.isBlank()) {
+            throw CoordinatorExceptions.invalidArgument("Missing host in JDBC URL: " + url);
+        }
+
+        Map<String, String> params = new LinkedHashMap<>();
+        String rawQuery = uri.getRawQuery();
+        if (rawQuery != null && !rawQuery.isEmpty()) {
+            for (String pair : rawQuery.split("&")) {
+                if (pair.isEmpty()) {
+                    continue;
+                }
+                int eq = pair.indexOf('=');
+                if (eq < 0) {
+                    params.put(decodeComponent(pair), "");
+                } else {
+                    String key = decodeComponent(pair.substring(0, eq));
+                    String val = decodeComponent(pair.substring(eq + 1));
+                    params.put(key, val);
+                }
+            }
+        }
+
+        if (info != null) {
+            for (String name : info.stringPropertyNames()) {
+                String value = info.getProperty(name);
+                if (value != null) {
+                    params.put(name, value);
+                }
+            }
+        }
+
+        String user = "";
+        String password = "";
+        String rawUserInfo = uri.getRawUserInfo();
+        if (rawUserInfo != null && !rawUserInfo.isEmpty()) {
+            int colon = rawUserInfo.indexOf(':');
+            if (colon < 0) {
+                user = decodeComponent(rawUserInfo);
+            } else {
+                user = decodeComponent(rawUserInfo.substring(0, colon));
+                password = decodeComponent(rawUserInfo.substring(colon + 1));
+            }
+        }
+        String propUser = firstPresent(params, "user", "username");
+        if (propUser != null && !propUser.isEmpty()) {
+            user = propUser;
+        }
+        String propPassword = firstPresent(params, "password");
+        if (propPassword != null) {
+            password = propPassword;
+        }
+
+        boolean ssl = explicitHttps;
+        String sslParam = firstPresent(params, "ssl", "tls");
+        if (sslParam != null && !sslParam.isBlank()) {
+            ssl = parseBoolean(sslParam, "ssl");
+        }
+        String scheme = ssl ? "https" : "http";
+
+        int port = uri.getPort();
+        if (port < 0) {
+            port = ssl ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT;
+        } else if (port == 0 || port > 65535) {
+            throw CoordinatorExceptions.invalidArgument("Port out of range (1..65535): " + port);
+        }
+
+        String database = DEFAULT_DATABASE;
+        String rawPath = uri.getRawPath();
+        if (rawPath != null && !rawPath.isEmpty() && !"/".equals(rawPath)) {
+            String trimmedPath = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
+            while (trimmedPath.endsWith("/")) {
+                trimmedPath = trimmedPath.substring(0, trimmedPath.length() - 1);
+            }
+            if (!trimmedPath.isEmpty()) {
+                int slash = trimmedPath.indexOf('/');
+                if (slash >= 0) {
+                    throw CoordinatorExceptions.invalidArgument(
+                            "Database path must be a single segment (use pathPrefix for reverse proxy prefixes): " + rawPath
+                    );
+                }
+                database = decodeComponent(trimmedPath);
+            }
+        }
+        String propDb = firstPresent(params, "database", "db");
+        if (propDb != null && !propDb.isBlank()) {
+            database = propDb.trim();
+        }
+
+        String sslCa = firstPresent(params, "sslCa", "tls_ca", "ssl_ca");
+        if (sslCa != null && sslCa.isBlank()) {
+            sslCa = null;
+        }
+
+        boolean sslVerify = true;
+        String sslVerifyParam = firstPresent(params, "sslVerify", "ssl_verify");
+        if (sslVerifyParam != null && !sslVerifyParam.isBlank()) {
+            sslVerify = parseBoolean(sslVerifyParam, "sslVerify");
+        }
+
+        int connectTimeout = DEFAULT_CONNECT_TIMEOUT_MS;
+        String ctParam = firstPresent(params, "connectTimeout", "connect_timeout");
+        if (ctParam != null && !ctParam.isBlank()) {
+            connectTimeout = parseNonNegativeInt(ctParam, "connectTimeout");
+        }
+
+        int socketTimeout = DEFAULT_SOCKET_TIMEOUT_MS;
+        String stParam = firstPresent(params, "socketTimeout", "socket_timeout", "queryTimeout", "query_timeout");
+        if (stParam != null && !stParam.isBlank()) {
+            socketTimeout = parseNonNegativeInt(stParam, "socketTimeout");
+        }
+
+        boolean readOnly = false;
+        String roParam = firstPresent(params, "readOnly", "read_only");
+        if (roParam != null && !roParam.isBlank()) {
+            readOnly = parseBoolean(roParam, "readOnly");
+        }
+
+        String pathPrefix = firstPresent(params, "pathPrefix", "path_prefix");
+        pathPrefix = normalizePathPrefix(pathPrefix);
+
+        String clientName = firstPresent(params, "clientName", "client_name");
+        if (clientName == null || clientName.isBlank()) {
+            clientName = "coordinatordb-jdbc/" + CoordinatorVersion.VERSION;
+        }
+
+        return new CoordinatorConfig(
+                scheme,
+                host,
+                port,
+                database,
+                user,
+                password,
+                ssl,
+                sslCa,
+                sslVerify,
+                connectTimeout,
+                socketTimeout,
+                readOnly,
+                pathPrefix,
+                clientName
+        );
+    }
+
+    static DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
+        CoordinatorConfig parsed = null;
+        try {
+            if (acceptsUrl(url)) {
+                parsed = parse(url, info);
+            }
+        } catch (SQLException ignored) {
+            // Return defaults when URL is incomplete (e.g. during IDE wizard setup).
+        }
+
+        return new DriverPropertyInfo[]{
+                prop("user", parsed != null ? parsed.user : "", "Username for HTTP Basic authentication"),
+                prop("password", parsed != null ? parsed.password : "", "Password for HTTP Basic authentication"),
+                prop("database", parsed != null ? parsed.database : DEFAULT_DATABASE, "Default database name"),
+                boolProp("ssl", parsed != null && parsed.ssl, "Use HTTPS instead of HTTP (recommended behind a TLS reverse proxy)"),
+                prop("sslCa", parsed != null && parsed.sslCa != null ? parsed.sslCa : "", "Path to a PEM CA certificate bundle for HTTPS verification"),
+                boolProp("sslVerify", parsed == null || parsed.sslVerify, "Verify TLS server certificates (set false only for local self-signed dev proxies)"),
+                prop("connectTimeout", String.valueOf(parsed != null ? parsed.connectTimeoutMillis : DEFAULT_CONNECT_TIMEOUT_MS), "HTTP connection timeout in milliseconds"),
+                prop("socketTimeout", String.valueOf(parsed != null ? parsed.socketTimeoutMillis : DEFAULT_SOCKET_TIMEOUT_MS), "Per-query HTTP read timeout in milliseconds (0 = unlimited)"),
+                boolProp("readOnly", parsed != null && parsed.readOnly, "Enforce read-only mode using HTTP GET for queries"),
+                prop("pathPrefix", parsed != null ? parsed.pathPrefix : "", "Optional URL path prefix when CoordinatorDB is behind a reverse proxy")
+        };
+    }
+
+    private static DriverPropertyInfo prop(String name, String value, String description) {
+        DriverPropertyInfo info = new DriverPropertyInfo(name, value);
+        info.description = description;
+        info.required = false;
+        return info;
+    }
+
+    private static DriverPropertyInfo boolProp(String name, boolean value, String description) {
+        DriverPropertyInfo info = prop(name, Boolean.toString(value), description);
+        info.choices = new String[]{"true", "false"};
+        return info;
+    }
+
+    String getScheme() {
+        return scheme;
+    }
+
+    String getHost() {
+        return host;
+    }
+
+    int getPort() {
+        return port;
+    }
+
+    String getDatabase() {
+        return database;
+    }
+
+    String getUser() {
+        return user;
+    }
+
+    String getPassword() {
+        return password;
+    }
+
+    boolean isSsl() {
+        return ssl;
+    }
+
+    String getSslCa() {
+        return sslCa;
+    }
+
+    boolean isSslVerify() {
+        return sslVerify;
+    }
+
+    int getConnectTimeoutMillis() {
+        return connectTimeoutMillis;
+    }
+
+    int getSocketTimeoutMillis() {
+        return socketTimeoutMillis;
+    }
+
+    boolean isReadOnly() {
+        return readOnly;
+    }
+
+    String getPathPrefix() {
+        return pathPrefix;
+    }
+
+    String getClientName() {
+        return clientName;
+    }
+
+    boolean hasCredentials() {
+        return !user.isEmpty() || !password.isEmpty();
+    }
+
+    String getJdbcUrlWithoutCredentials(String currentDatabase) {
+        String db = (currentDatabase == null || currentDatabase.isEmpty()) ? database : currentDatabase;
+        String hostPart = formatHostForUri(host);
+        return URL_PREFIX + scheme + "://" + hostPart + ":" + port + "/" + encodeComponent(db);
+    }
+
+    URI pingUri() {
+        return URI.create(baseOrigin() + pathPrefix + "/ping");
+    }
+
+    URI livenessUri() {
+        return URI.create(baseOrigin() + pathPrefix + "/");
+    }
+
+    URI queryUri(String activeDatabase, String getQuerySql, Map<String, String> queryParams) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(baseOrigin()).append(pathPrefix).append("/");
+        boolean first = true;
+        if (activeDatabase != null && !activeDatabase.isEmpty()) {
+            sb.append("?database=").append(encodeFormValue(activeDatabase));
+            first = false;
+        }
+        if (getQuerySql != null) {
+            sb.append(first ? '?' : '&').append("query=").append(encodeFormValue(getQuerySql));
+            first = false;
+        }
+        if (queryParams != null && !queryParams.isEmpty()) {
+            for (Map.Entry<String, String> entry : queryParams.entrySet()) {
+                sb.append(first ? '?' : '&')
+                        .append("param_")
+                        .append(encodeFormValue(entry.getKey()))
+                        .append('=')
+                        .append(encodeFormValue(entry.getValue()));
+                first = false;
+            }
+        }
+        return URI.create(sb.toString());
+    }
+
+    private String baseOrigin() {
+        return scheme + "://" + formatHostForUri(host) + ":" + port;
+    }
+
+    private static String formatHostForUri(String host) {
+        if (host.contains(":") && !host.startsWith("[")) {
+            return "[" + host + "]";
+        }
+        return host;
+    }
+
+    private static String normalizePathPrefix(String raw) {
+        if (raw == null || raw.isBlank() || "/".equals(raw.trim())) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (!trimmed.startsWith("/")) {
+            trimmed = "/" + trimmed;
+        }
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        return trimmed;
+    }
+
+    private static String firstPresent(Map<String, String> map, String... keys) {
+        for (String key : keys) {
+            if (map.containsKey(key)) {
+                return map.get(key);
+            }
+        }
+        return null;
+    }
+
+    private static boolean parseBoolean(String value, String name) throws SQLException {
+        String lower = value.trim().toLowerCase(Locale.ROOT);
+        if ("true".equals(lower) || "1".equals(lower) || "yes".equals(lower)) {
+            return true;
+        }
+        if ("false".equals(lower) || "0".equals(lower) || "no".equals(lower)) {
+            return false;
+        }
+        throw CoordinatorExceptions.invalidArgument("Invalid boolean value for '" + name + "': " + value);
+    }
+
+    private static int parseNonNegativeInt(String value, String name) throws SQLException {
+        try {
+            int parsed = Integer.parseInt(value.trim());
+            if (parsed < 0) {
+                throw CoordinatorExceptions.invalidArgument("Property '" + name + "' must be >= 0: " + value);
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw CoordinatorExceptions.invalidArgument("Invalid integer value for '" + name + "': " + value);
+        }
+    }
+
+    private static String decodeComponent(String value) {
+        return URLDecoder.decode(value.replace("+", "%2B"), StandardCharsets.UTF_8);
+    }
+
+    private static String encodeComponent(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static String encodeFormValue(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    }
+}

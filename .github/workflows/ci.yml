@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build & Test (JDK ${{ matrix.java }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['11', '17', '21']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Install CoordinatorDB binary for live integration tests
+        run: |
+          set -euo pipefail
+          curl -fsSL https://coordinatordb.com/install | bash
+          chmod +x ./coordinator-db
+          ./coordinator-db --version
+
+      - name: Run unit and live integration tests & build JAR
+        run: |
+          set -euo pipefail
+          ./mvnw -B clean package -Dcoordinatordb.binary="$PWD/coordinator-db"
+
+      - name: Verify packaged JAR contents
+        run: |
+          set -euo pipefail
+          jar_file="$(ls target/coordinatordb-jdbc-[0-9]*.jar | grep -vE '-(sources|javadoc)\.jar$' | head -n 1)"
+          echo "Inspecting $jar_file"
+          jar tf "$jar_file" | grep -Fx "META-INF/services/java.sql.Driver"
+          jar tf "$jar_file" | grep -Fx "com/coordinatordb/jdbc/CoordinatorDriver.class"
+          jar tf "$jar_file" | grep -Fx "coordinatordb-jdbc.properties"
+          ls -lh "$jar_file"

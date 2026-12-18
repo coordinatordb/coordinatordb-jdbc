@@ -1,0 +1,257 @@
+package com.coordinatordb.jdbc;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.Collection;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
+
+/**
+ * Zero-dependency HTTP/1.1 transport built on JDK {@link HttpClient}.
+ */
+final class CoordinatorHttpClient {
+
+    private final CoordinatorConfig config;
+    private final HttpClient httpClient;
+    private final String authorizationHeader;
+
+    CoordinatorHttpClient(CoordinatorConfig config) throws SQLException {
+        this.config = config;
+        this.httpClient = buildHttpClient(config);
+        this.authorizationHeader = buildAuthHeader(config);
+    }
+
+    /**
+     * Checks server reachability via {@code GET /ping}, and when credentials are configured,
+     * validates authentication via {@code GET /}.
+     */
+    boolean ping(int timeoutSeconds) {
+        int timeoutMs = timeoutSeconds > 0
+                ? timeoutSeconds * 1000
+                : Math.max(config.getConnectTimeoutMillis(), 5_000);
+        try {
+            URI uri = config.hasCredentials() ? config.livenessUri() : config.pingUri();
+            HttpRequest.Builder req = baseRequest(uri, timeoutMs).GET();
+            HttpResponse<String> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            return resp.statusCode() == 200;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Executes a SQL statement over CoordinatorDB's HTTP SQL endpoint and returns a streaming response.
+     *
+     * @param activeFutureHolder optional single-element array populated with the in-flight future so
+     *                           {@link java.sql.Statement#cancel()} can abort it cleanly.
+     */
+    HttpQueryResponse execute(
+            String database,
+            String sql,
+            Map<String, String> queryParams,
+            boolean useGetReadOnly,
+            int timeoutMillis,
+            CompletableFuture<?>[] activeFutureHolder
+    ) throws SQLException {
+        int effectiveTimeout = timeoutMillis > 0 ? timeoutMillis : config.getSocketTimeoutMillis();
+        URI uri;
+        HttpRequest.Builder builder;
+        if (useGetReadOnly) {
+            uri = config.queryUri(database, sql, queryParams);
+            builder = baseRequest(uri, effectiveTimeout).GET();
+        } else {
+            uri = config.queryUri(database, null, queryParams);
+            builder = baseRequest(uri, effectiveTimeout)
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .POST(HttpRequest.BodyPublishers.ofString(sql, StandardCharsets.UTF_8));
+        }
+
+        CompletableFuture<HttpResponse<InputStream>> future = httpClient.sendAsync(
+                builder.build(),
+                HttpResponse.BodyHandlers.ofInputStream()
+        );
+        if (activeFutureHolder != null && activeFutureHolder.length > 0) {
+            activeFutureHolder[0] = future;
+        }
+
+        HttpResponse<InputStream> response;
+        try {
+            response = future.get();
+        } catch (CancellationException e) {
+            throw new SQLException("Query was cancelled", "57014", e);
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new SQLException("Query execution interrupted", "57014", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (cause instanceof HttpTimeoutException) {
+                throw CoordinatorExceptions.timeout("Query timed out after " + effectiveTimeout + " ms", cause);
+            }
+            throw CoordinatorExceptions.connectionFailed(
+                    "Failed to execute HTTP request against " + config.getHost() + ":" + config.getPort() + ": " + cause.getMessage(),
+                    cause
+            );
+        } finally {
+            if (activeFutureHolder != null && activeFutureHolder.length > 0) {
+                activeFutureHolder[0] = null;
+            }
+        }
+
+        int status = response.statusCode();
+        String contentType = response.headers().firstValue("Content-Type").orElse("");
+        InputStream body = response.body();
+
+        if (status >= 200 && status < 300) {
+            boolean hasHeader = contentType.toLowerCase(Locale.ROOT).contains("header=present");
+            return new HttpQueryResponse(status, contentType, hasHeader, body);
+        }
+
+        String errorBody;
+        try (InputStream errStream = body) {
+            errorBody = new String(errStream.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            errorBody = "HTTP error " + status + " (failed to read error body: " + e.getMessage() + ")";
+        }
+        throw CoordinatorExceptions.fromHttpError(status, errorBody);
+    }
+
+    private HttpRequest.Builder baseRequest(URI uri, int timeoutMillis) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
+                .header("User-Agent", config.getClientName());
+        if (authorizationHeader != null) {
+            builder.header("Authorization", authorizationHeader);
+        }
+        if (timeoutMillis > 0) {
+            builder.timeout(Duration.ofMillis(timeoutMillis));
+        }
+        return builder;
+    }
+
+    private static HttpClient buildHttpClient(CoordinatorConfig config) throws SQLException {
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .followRedirects(HttpClient.Redirect.NEVER);
+        if (config.getConnectTimeoutMillis() > 0) {
+            builder.connectTimeout(Duration.ofMillis(config.getConnectTimeoutMillis()));
+        }
+        if (config.isSsl()) {
+            if (!config.isSslVerify()) {
+                builder.sslContext(createTrustAllSslContext());
+            } else if (config.getSslCa() != null) {
+                builder.sslContext(createCustomCaSslContext(config.getSslCa()));
+            }
+        }
+        return builder.build();
+    }
+
+    private static String buildAuthHeader(CoordinatorConfig config) {
+        if (!config.hasCredentials()) {
+            return null;
+        }
+        String raw = config.getUser() + ":" + config.getPassword();
+        String encoded = Base64.getEncoder().encodeToString(raw.getBytes(StandardCharsets.UTF_8));
+        return "Basic " + encoded;
+    }
+
+    private static SSLContext createCustomCaSslContext(String pemPath) throws SQLException {
+        try {
+            byte[] pemBytes = Files.readAllBytes(Path.of(pemPath));
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            Collection<? extends Certificate> certs = cf.generateCertificates(new ByteArrayInputStream(pemBytes));
+            if (certs.isEmpty()) {
+                throw CoordinatorExceptions.invalidArgument("No X.509 certificates found in sslCa file: " + pemPath);
+            }
+            KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+            ks.load(null, null);
+            int idx = 0;
+            for (Certificate cert : certs) {
+                ks.setCertificateEntry("ca-" + idx++, cert);
+            }
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(ks);
+            SSLContext sslContext = SSLContext.getInstance("TLS");
+            sslContext.init(null, tmf.getTrustManagers(), new SecureRandom());
+            return sslContext;
+        } catch (SQLException e) {
+            throw e;
+        } catch (IOException | GeneralSecurityException e) {
+            throw CoordinatorExceptions.connectionFailed("Failed to load sslCa PEM bundle '" + pemPath + "': " + e.getMessage(), e);
+        }
+    }
+
+    private static SSLContext createTrustAllSslContext() throws SQLException {
+        try {
+            TrustManager[] trustAll = new TrustManager[]{
+                    new X509TrustManager() {
+                        @Override
+                        public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                        }
+
+                        @Override
+                        public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                        }
+
+                        @Override
+                        public X509Certificate[] getAcceptedIssuers() {
+                            return new X509Certificate[0];
+                        }
+                    }
+            };
+            SSLContext sslContext = SSLContext.getInstance("TLS");
+            sslContext.init(null, trustAll, new SecureRandom());
+            return sslContext;
+        } catch (GeneralSecurityException e) {
+            throw CoordinatorExceptions.connectionFailed("Failed to initialize TLS context", e);
+        }
+    }
+
+    static final class HttpQueryResponse implements AutoCloseable {
+        final int statusCode;
+        final String contentType;
+        final boolean hasHeader;
+        final InputStream body;
+
+        HttpQueryResponse(int statusCode, String contentType, boolean hasHeader, InputStream body) {
+            this.statusCode = statusCode;
+            this.contentType = contentType;
+            this.hasHeader = hasHeader;
+            this.body = body;
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (body != null) {
+                body.close();
+            }
+        }
+    }
+}
