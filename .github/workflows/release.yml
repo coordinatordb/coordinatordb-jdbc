@@ -45,12 +45,71 @@ jobs:
           java-version: '21'
           cache: maven
 
-      - name: Install CoordinatorDB binary for live integration tests
+      - name: Install latest released CoordinatorDB binary
+        id: release-probe
         run: |
           set -euo pipefail
           curl -fsSL https://coordinatordb.com/install | bash
           chmod +x ./coordinator-db
           ./coordinator-db --version
+          if bash .github/scripts/probe-http-sessions.sh ./coordinator-db; then
+            echo "use_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_release=false" >> "$GITHUB_OUTPUT"
+            main_sha="$(git ls-remote https://github.com/coordinatordb/coordinatordb.git refs/heads/main | awk '{print $1}')"
+            test -n "$main_sha"
+            echo "Latest release does not support HTTP sessions yet; falling back to coordinatordb/coordinatordb@main (${main_sha})"
+            echo "main_sha=${main_sha}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore cached CoordinatorDB main binary
+        id: server-cache
+        if: steps.release-probe.outputs.use_release != 'true'
+        uses: actions/cache@v6
+        with:
+          path: coordinator-db-main
+          key: coordinator-db-linux-x86_64-${{ steps.release-probe.outputs.main_sha }}
+
+      - name: Fetch CoordinatorDB main source
+        if: steps.release-probe.outputs.use_release != 'true' && steps.server-cache.outputs.cache-hit != 'true'
+        env:
+          MAIN_SHA: ${{ steps.release-probe.outputs.main_sha }}
+        run: |
+          set -euo pipefail
+          git init server-src
+          git -C server-src fetch --depth 1 https://github.com/coordinatordb/coordinatordb.git "$MAIN_SHA"
+          git -C server-src checkout FETCH_HEAD
+
+      - name: Install Rust toolchain
+        if: steps.release-probe.outputs.use_release != 'true' && steps.server-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        if: steps.release-probe.outputs.use_release != 'true' && steps.server-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server-src
+          key: coordinator-cli-dev
+
+      - name: Build CoordinatorDB from main
+        if: steps.release-probe.outputs.use_release != 'true' && steps.server-cache.outputs.cache-hit != 'true'
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path server-src/Cargo.toml -p coordinator-cli
+          cp server-src/target/debug/coordinator-db ./coordinator-db-main
+          chmod +x ./coordinator-db-main
+
+      - name: Verify fallback CoordinatorDB binary
+        if: steps.release-probe.outputs.use_release != 'true'
+        run: |
+          set -euo pipefail
+          cp ./coordinator-db-main ./coordinator-db
+          chmod +x ./coordinator-db
+          ./coordinator-db --version
+          bash .github/scripts/probe-http-sessions.sh ./coordinator-db
 
       - name: Align pom.xml version with release tag
         env:
