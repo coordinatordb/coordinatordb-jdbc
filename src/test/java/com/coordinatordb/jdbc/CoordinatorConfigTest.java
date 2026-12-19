@@ -90,6 +90,26 @@ class CoordinatorConfigTest {
         assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost/a/b", null));
         assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?ssl=maybe", null));
         assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?connectTimeout=-1", null));
+        assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?sessionTimeout=0", null));
+        assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?sessionTimeout=-5", null));
+    }
+
+    @Test
+    void parsesSessionTimeoutAndBuildsSessionUris() throws SQLException {
+        CoordinatorConfig defaults = CoordinatorConfig.parse("jdbc:coordinatordb://localhost/default", null);
+        assertEquals(60, defaults.getSessionTimeoutSeconds());
+
+        CoordinatorConfig custom = CoordinatorConfig.parse(
+                "jdbc:coordinatordb://localhost:24702/analytics?sessionTimeout=120", null);
+        assertEquals(120, custom.getSessionTimeoutSeconds());
+        assertEquals(
+                "http://localhost:24702/?database=analytics&session_id=sid-1&session_timeout=120&session_check=1",
+                custom.queryUri("analytics", null, null, "sid-1", 120, true).toString()
+        );
+        assertEquals(
+                "http://localhost:24702/?session_id=sid-1&session_close=1",
+                custom.closeSessionUri("sid-1").toString()
+        );
     }
 
     @Test

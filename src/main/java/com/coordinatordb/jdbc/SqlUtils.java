@@ -630,6 +630,26 @@ final class SqlUtils {
         return sql.substring(start, end);
     }
 
+    /**
+     * Quotes a SQL identifier safely using double quotes for CoordinatorDB statements
+     * such as {@code SAVEPOINT}, {@code USE}, and {@code RELEASE SAVEPOINT}.
+     */
+    static String quoteIdentifier(String identifier) {
+        if (identifier == null || identifier.isEmpty()) {
+            return "\"\"";
+        }
+        return "\"" + identifier.replace("\"", "\"\"") + "\"";
+    }
+
+    /**
+     * Returns {@code true} if the leading keyword starts a transaction-control statement
+     * ({@code BEGIN}, {@code START}, {@code COMMIT}, {@code ROLLBACK}).
+     */
+    static boolean isTransactionBoundary(String sql) {
+        String kw = leadingKeyword(sql);
+        return "BEGIN".equals(kw) || "START".equals(kw) || "COMMIT".equals(kw) || "ROLLBACK".equals(kw);
+    }
+
     private static boolean isWordStart(char c) {
         return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
     }

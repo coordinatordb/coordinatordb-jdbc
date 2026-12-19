@@ -742,7 +742,7 @@ final class CoordinatorDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean supportsGroupByBeyondSelect() { return true; }
     @Override public boolean supportsLikeEscapeClause() { return true; }
     @Override public boolean supportsMultipleResultSets() { return false; }
-    @Override public boolean supportsMultipleTransactions() { return false; }
+    @Override public boolean supportsMultipleTransactions() { return true; }
     @Override public boolean supportsNonNullableColumns() { return true; }
     @Override public boolean supportsMinimumSQLGrammar() { return true; }
     @Override public boolean supportsCoreSQLGrammar() { return true; }
@@ -805,10 +805,10 @@ final class CoordinatorDatabaseMetaData implements DatabaseMetaData {
     @Override public int getMaxTableNameLength() { return 0; }
     @Override public int getMaxTablesInSelect() { return 0; }
     @Override public int getMaxUserNameLength() { return 0; }
-    @Override public int getDefaultTransactionIsolation() { return Connection.TRANSACTION_NONE; }
-    @Override public boolean supportsTransactions() { return false; }
-    @Override public boolean supportsTransactionIsolationLevel(int level) { return level == Connection.TRANSACTION_NONE; }
-    @Override public boolean supportsDataDefinitionAndDataManipulationTransactions() { return false; }
+    @Override public int getDefaultTransactionIsolation() { return Connection.TRANSACTION_REPEATABLE_READ; }
+    @Override public boolean supportsTransactions() { return true; }
+    @Override public boolean supportsTransactionIsolationLevel(int level) { return level == Connection.TRANSACTION_REPEATABLE_READ; }
+    @Override public boolean supportsDataDefinitionAndDataManipulationTransactions() { return true; }
     @Override public boolean supportsDataManipulationTransactionsOnly() { return false; }
     @Override public boolean dataDefinitionCausesTransactionCommit() { return false; }
     @Override public boolean dataDefinitionIgnoredInTransactions() { return false; }
@@ -826,7 +826,7 @@ final class CoordinatorDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean deletesAreDetected(int type) { return false; }
     @Override public boolean insertsAreDetected(int type) { return false; }
     @Override public boolean supportsBatchUpdates() { return true; }
-    @Override public boolean supportsSavepoints() { return false; }
+    @Override public boolean supportsSavepoints() { return true; }
     @Override public boolean supportsNamedParameters() { return false; }
     @Override public boolean supportsMultipleOpenResults() { return false; }
     @Override public boolean supportsGetGeneratedKeys() { return false; }

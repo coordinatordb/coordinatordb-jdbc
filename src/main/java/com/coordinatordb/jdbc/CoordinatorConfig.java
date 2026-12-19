@@ -29,6 +29,7 @@ final class CoordinatorConfig {
     static final String DEFAULT_DATABASE = "default";
     static final int DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
     static final int DEFAULT_SOCKET_TIMEOUT_MS = 0;
+    static final int DEFAULT_SESSION_TIMEOUT_SECONDS = 60;
 
     private final String scheme;
     private final String host;
@@ -41,6 +42,7 @@ final class CoordinatorConfig {
     private final boolean sslVerify;
     private final int connectTimeoutMillis;
     private final int socketTimeoutMillis;
+    private final int sessionTimeoutSeconds;
     private final boolean readOnly;
     private final String pathPrefix;
     private final String clientName;
@@ -57,6 +59,7 @@ final class CoordinatorConfig {
             boolean sslVerify,
             int connectTimeoutMillis,
             int socketTimeoutMillis,
+            int sessionTimeoutSeconds,
             boolean readOnly,
             String pathPrefix,
             String clientName
@@ -72,6 +75,7 @@ final class CoordinatorConfig {
         this.sslVerify = sslVerify;
         this.connectTimeoutMillis = connectTimeoutMillis;
         this.socketTimeoutMillis = socketTimeoutMillis;
+        this.sessionTimeoutSeconds = sessionTimeoutSeconds;
         this.readOnly = readOnly;
         this.pathPrefix = pathPrefix;
         this.clientName = clientName;
@@ -221,6 +225,12 @@ final class CoordinatorConfig {
             socketTimeout = parseNonNegativeInt(stParam, "socketTimeout");
         }
 
+        int sessionTimeout = DEFAULT_SESSION_TIMEOUT_SECONDS;
+        String sessParam = firstPresent(params, "sessionTimeout", "session_timeout");
+        if (sessParam != null && !sessParam.isBlank()) {
+            sessionTimeout = parsePositiveInt(sessParam, "sessionTimeout");
+        }
+
         boolean readOnly = false;
         String roParam = firstPresent(params, "readOnly", "read_only");
         if (roParam != null && !roParam.isBlank()) {
@@ -247,6 +257,7 @@ final class CoordinatorConfig {
                 sslVerify,
                 connectTimeout,
                 socketTimeout,
+                sessionTimeout,
                 readOnly,
                 pathPrefix,
                 clientName
@@ -272,6 +283,7 @@ final class CoordinatorConfig {
                 boolProp("sslVerify", parsed == null || parsed.sslVerify, "Verify TLS server certificates (set false only for local self-signed dev proxies)"),
                 prop("connectTimeout", String.valueOf(parsed != null ? parsed.connectTimeoutMillis : DEFAULT_CONNECT_TIMEOUT_MS), "HTTP connection timeout in milliseconds"),
                 prop("socketTimeout", String.valueOf(parsed != null ? parsed.socketTimeoutMillis : DEFAULT_SOCKET_TIMEOUT_MS), "Per-query HTTP read timeout in milliseconds (0 = unlimited)"),
+                prop("sessionTimeout", String.valueOf(parsed != null ? parsed.sessionTimeoutSeconds : DEFAULT_SESSION_TIMEOUT_SECONDS), "Idle timeout in seconds for transactional HTTP sessions"),
                 boolProp("readOnly", parsed != null && parsed.readOnly, "Enforce read-only mode using HTTP GET for queries"),
                 prop("pathPrefix", parsed != null ? parsed.pathPrefix : "", "Optional URL path prefix when CoordinatorDB is behind a reverse proxy")
         };
@@ -334,6 +346,10 @@ final class CoordinatorConfig {
         return socketTimeoutMillis;
     }
 
+    int getSessionTimeoutSeconds() {
+        return sessionTimeoutSeconds;
+    }
+
     boolean isReadOnly() {
         return readOnly;
     }
@@ -365,12 +381,33 @@ final class CoordinatorConfig {
     }
 
     URI queryUri(String activeDatabase, String getQuerySql, Map<String, String> queryParams) {
+        return queryUri(activeDatabase, getQuerySql, queryParams, null, 0, false);
+    }
+
+    URI queryUri(
+            String activeDatabase,
+            String getQuerySql,
+            Map<String, String> queryParams,
+            String sessionId,
+            int sessionTimeoutSec,
+            boolean sessionCheck
+    ) {
         StringBuilder sb = new StringBuilder();
         sb.append(baseOrigin()).append(pathPrefix).append("/");
         boolean first = true;
         if (activeDatabase != null && !activeDatabase.isEmpty()) {
             sb.append("?database=").append(encodeFormValue(activeDatabase));
             first = false;
+        }
+        if (sessionId != null && !sessionId.isEmpty()) {
+            sb.append(first ? '?' : '&').append("session_id=").append(encodeFormValue(sessionId));
+            first = false;
+            if (sessionTimeoutSec > 0) {
+                sb.append("&session_timeout=").append(sessionTimeoutSec);
+            }
+            if (sessionCheck) {
+                sb.append("&session_check=1");
+            }
         }
         if (getQuerySql != null) {
             sb.append(first ? '?' : '&').append("query=").append(encodeFormValue(getQuerySql));
@@ -387,6 +424,11 @@ final class CoordinatorConfig {
             }
         }
         return URI.create(sb.toString());
+    }
+
+    URI closeSessionUri(String sessionId) {
+        return URI.create(baseOrigin() + pathPrefix + "/?session_id="
+                + encodeFormValue(sessionId) + "&session_close=1");
     }
 
     private String baseOrigin() {
@@ -439,6 +481,18 @@ final class CoordinatorConfig {
             int parsed = Integer.parseInt(value.trim());
             if (parsed < 0) {
                 throw CoordinatorExceptions.invalidArgument("Property '" + name + "' must be >= 0: " + value);
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw CoordinatorExceptions.invalidArgument("Invalid integer value for '" + name + "': " + value);
+        }
+    }
+
+    private static int parsePositiveInt(String value, String name) throws SQLException {
+        try {
+            int parsed = Integer.parseInt(value.trim());
+            if (parsed <= 0) {
+                throw CoordinatorExceptions.invalidArgument("Property '" + name + "' must be > 0: " + value);
             }
             return parsed;
         } catch (NumberFormatException e) {

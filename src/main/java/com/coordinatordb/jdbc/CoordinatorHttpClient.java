@@ -36,6 +36,8 @@ import javax.net.ssl.X509TrustManager;
  */
 final class CoordinatorHttpClient {
 
+    private static final String HEADER_IN_TRANSACTION = "X-CoordinatorDB-In-Transaction";
+
     private final CoordinatorConfig config;
     private final HttpClient httpClient;
     private final String authorizationHeader;
@@ -81,14 +83,40 @@ final class CoordinatorHttpClient {
             int timeoutMillis,
             CompletableFuture<?>[] activeFutureHolder
     ) throws SQLException {
+        return execute(database, sql, queryParams, null, useGetReadOnly, timeoutMillis, activeFutureHolder, null);
+    }
+
+    /**
+     * Executes a SQL statement over CoordinatorDB's HTTP SQL endpoint, optionally bound to a
+     * stateful HTTP session.
+     *
+     * @param session            optional stateful HTTP session parameters ({@code null} for stateless mode).
+     * @param inTransactionSink  optional 1-element array populated with the server's
+     *                           {@code X-CoordinatorDB-In-Transaction} header value even when the
+     *                           statement returns an HTTP error status.
+     */
+    HttpQueryResponse execute(
+            String database,
+            String sql,
+            Map<String, String> queryParams,
+            SessionOptions session,
+            boolean useGetReadOnly,
+            int timeoutMillis,
+            CompletableFuture<?>[] activeFutureHolder,
+            Boolean[] inTransactionSink
+    ) throws SQLException {
         int effectiveTimeout = timeoutMillis > 0 ? timeoutMillis : config.getSocketTimeoutMillis();
+        String sessionId = session != null ? session.sessionId : null;
+        int sessionTimeout = session != null ? session.timeoutSeconds : 0;
+        boolean sessionCheck = session != null && session.sessionCheck;
+
         URI uri;
         HttpRequest.Builder builder;
         if (useGetReadOnly) {
-            uri = config.queryUri(database, sql, queryParams);
+            uri = config.queryUri(database, sql, queryParams, sessionId, sessionTimeout, sessionCheck);
             builder = baseRequest(uri, effectiveTimeout).GET();
         } else {
-            uri = config.queryUri(database, null, queryParams);
+            uri = config.queryUri(database, null, queryParams, sessionId, sessionTimeout, sessionCheck);
             builder = baseRequest(uri, effectiveTimeout)
                     .header("Content-Type", "text/plain; charset=utf-8")
                     .POST(HttpRequest.BodyPublishers.ofString(sql, StandardCharsets.UTF_8));
@@ -128,11 +156,15 @@ final class CoordinatorHttpClient {
 
         int status = response.statusCode();
         String contentType = response.headers().firstValue("Content-Type").orElse("");
+        Boolean inTransaction = parseInTransactionHeader(response.headers().firstValue(HEADER_IN_TRANSACTION).orElse(null));
+        if (inTransactionSink != null && inTransactionSink.length > 0) {
+            inTransactionSink[0] = inTransaction;
+        }
         InputStream body = response.body();
 
         if (status >= 200 && status < 300) {
             boolean hasHeader = contentType.toLowerCase(Locale.ROOT).contains("header=present");
-            return new HttpQueryResponse(status, contentType, hasHeader, body);
+            return new HttpQueryResponse(status, contentType, hasHeader, inTransaction, body);
         }
 
         String errorBody;
@@ -142,6 +174,42 @@ final class CoordinatorHttpClient {
             errorBody = "HTTP error " + status + " (failed to read error body: " + e.getMessage() + ")";
         }
         throw CoordinatorExceptions.fromHttpError(status, errorBody);
+    }
+
+    /**
+     * Best-effort explicit close of a server-side HTTP session via {@code POST /?session_id=...&session_close=1}.
+     * Rolls back any uncommitted transaction on the server immediately.
+     */
+    void closeSession(String sessionId, int timeoutMillis) {
+        if (sessionId == null || sessionId.isEmpty()) {
+            return;
+        }
+        int effectiveTimeout = timeoutMillis > 0 ? Math.min(timeoutMillis, 5_000) : 5_000;
+        try {
+            URI uri = config.closeSessionUri(sessionId);
+            HttpRequest request = baseRequest(uri, effectiveTimeout)
+                    .POST(HttpRequest.BodyPublishers.noBody())
+                    .build();
+            httpClient.send(request, HttpResponse.BodyHandlers.discarding());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {
+            // Best-effort close; server-side idle timeout reaper rolls back orphaned sessions.
+        }
+    }
+
+    private static Boolean parseInTransactionHeader(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        if ("1".equals(trimmed) || "true".equalsIgnoreCase(trimmed)) {
+            return Boolean.TRUE;
+        }
+        if ("0".equals(trimmed) || "false".equalsIgnoreCase(trimmed)) {
+            return Boolean.FALSE;
+        }
+        return null;
     }
 
     private HttpRequest.Builder baseRequest(URI uri, int timeoutMillis) {
@@ -234,16 +302,30 @@ final class CoordinatorHttpClient {
         }
     }
 
+    static final class SessionOptions {
+        final String sessionId;
+        final int timeoutSeconds;
+        final boolean sessionCheck;
+
+        SessionOptions(String sessionId, int timeoutSeconds, boolean sessionCheck) {
+            this.sessionId = sessionId;
+            this.timeoutSeconds = timeoutSeconds;
+            this.sessionCheck = sessionCheck;
+        }
+    }
+
     static final class HttpQueryResponse implements AutoCloseable {
         final int statusCode;
         final String contentType;
         final boolean hasHeader;
+        final Boolean inTransaction;
         final InputStream body;
 
-        HttpQueryResponse(int statusCode, String contentType, boolean hasHeader, InputStream body) {
+        HttpQueryResponse(int statusCode, String contentType, boolean hasHeader, Boolean inTransaction, InputStream body) {
             this.statusCode = statusCode;
             this.contentType = contentType;
             this.hasHeader = hasHeader;
+            this.inTransaction = inTransaction;
             this.body = body;
         }
 

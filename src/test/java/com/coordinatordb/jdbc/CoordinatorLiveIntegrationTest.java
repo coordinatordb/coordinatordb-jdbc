@@ -26,6 +26,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -598,6 +599,158 @@ class CoordinatorLiveIntegrationTest {
                 }
             }
             deleteQuietly(authDir);
+        }
+    }
+
+    @Test
+    void supportsSessionTransactionsCommitRollbackBatchAndSnapshotIsolation() throws Exception {
+        String table = "jdbc_tx_" + System.nanoTime();
+        String ddlTable = "jdbc_tx_ddl_" + System.nanoTime();
+        try (Connection conn1 = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Connection conn2 = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement s1 = conn1.createStatement();
+             Statement s2 = conn2.createStatement()) {
+
+            s1.executeUpdate("CREATE TABLE " + table + " (id Int64, label String) ORDER BY id");
+            s1.executeUpdate("INSERT INTO " + table + " VALUES (1, 'initial')");
+
+            // Start real server-side transaction on conn1.
+            conn1.setAutoCommit(false);
+            assertFalse(conn1.getAutoCommit());
+
+            s1.executeUpdate("INSERT INTO " + table + " VALUES (2, 'uncommitted')");
+            try (PreparedStatement ps = conn1.prepareStatement("INSERT INTO " + table + " VALUES (?, ?)")) {
+                ps.setLong(1, 3L);
+                ps.setString(2, "batch-1");
+                ps.addBatch();
+                ps.setLong(1, 4L);
+                ps.setString(2, "batch-2");
+                ps.addBatch();
+                ps.executeBatch();
+            }
+            s1.executeUpdate("CREATE TABLE " + ddlTable + " (k Int64) ORDER BY k");
+
+            // conn1 sees its own uncommitted rows; conn2 does NOT (MVCC Snapshot Isolation).
+            assertEquals(4L, queryLong(s1, "SELECT count() FROM " + table));
+            assertEquals(1L, queryLong(s2, "SELECT count() FROM " + table));
+
+            // Rollback genuinely reverts inserts, batches, and DDL.
+            conn1.rollback();
+            assertFalse(conn1.getAutoCommit());
+            assertEquals(1L, queryLong(s2, "SELECT count() FROM " + table));
+            assertEquals(0L, queryLong(s2, "EXISTS TABLE " + ddlTable));
+
+            // Second transaction on the same autoCommit=false connection starts lazily and commits.
+            s1.executeUpdate("INSERT INTO " + table + " VALUES (10, 'committed')");
+            assertEquals(1L, queryLong(s2, "SELECT count() FROM " + table));
+            conn1.commit();
+            assertEquals(2L, queryLong(s2, "SELECT count() FROM " + table));
+
+            // Switching setAutoCommit(true) commits any active transaction and closes server session.
+            s1.executeUpdate("INSERT INTO " + table + " VALUES (11, 'auto-committed-on-toggle')");
+            assertEquals(2L, queryLong(s2, "SELECT count() FROM " + table));
+            conn1.setAutoCommit(true);
+            assertTrue(conn1.getAutoCommit());
+            assertEquals(3L, queryLong(s2, "SELECT count() FROM " + table));
+        }
+    }
+
+    @Test
+    void supportsSavepointsAndAbortedTransactionRecovery() throws Exception {
+        String table = "jdbc_sp_" + System.nanoTime();
+        try (Connection conn = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement stmt = conn.createStatement()) {
+
+            stmt.executeUpdate("CREATE TABLE " + table + " (id Int64, note String) ORDER BY id");
+
+            conn.setAutoCommit(false);
+            stmt.executeUpdate("INSERT INTO " + table + " VALUES (1, 'first')");
+
+            Savepoint sp1 = conn.setSavepoint();
+            assertTrue(sp1.getSavepointId() > 0);
+            stmt.executeUpdate("INSERT INTO " + table + " VALUES (2, 'discarded-by-unnamed')");
+
+            Savepoint sp2 = conn.setSavepoint("before_error");
+            assertEquals("before_error", sp2.getSavepointName());
+            stmt.executeUpdate("INSERT INTO " + table + " VALUES (3, 'discarded-by-named')");
+
+            // Trigger an error inside the transaction -> server enters Aborted state.
+            assertThrows(SQLException.class, () -> stmt.executeQuery("SELECT * FROM nonexistent_table_xyz"));
+
+            // Recover to sp2, then roll back further to sp1, release sp1, insert final row, and commit.
+            conn.rollback(sp2);
+            assertEquals(2L, queryLong(stmt, "SELECT count() FROM " + table));
+
+            conn.rollback(sp1);
+            conn.releaseSavepoint(sp1);
+            stmt.executeUpdate("INSERT INTO " + table + " VALUES (4, 'kept')");
+            conn.commit();
+            conn.setAutoCommit(true);
+
+            try (ResultSet rs = stmt.executeQuery("SELECT id, note FROM " + table + " ORDER BY id")) {
+                assertTrue(rs.next());
+                assertEquals(1L, rs.getLong(1));
+                assertEquals("first", rs.getString(2));
+                assertTrue(rs.next());
+                assertEquals(4L, rs.getLong(1));
+                assertEquals("kept", rs.getString(2));
+                assertFalse(rs.next());
+            }
+        }
+    }
+
+    @Test
+    void supportsReadOnlyTransactionsCloseAutoRollbackAndSessionExpiryDetection() throws Exception {
+        String table = "jdbc_ro_close_" + System.nanoTime();
+        try (Connection setup = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement stmt = setup.createStatement()) {
+            stmt.executeUpdate("CREATE TABLE " + table + " (id Int64) ORDER BY id");
+        }
+
+        // 1. Closing a connection with an uncommitted transaction rolls back immediately.
+        try (Connection writer = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement stmt = writer.createStatement()) {
+            writer.setAutoCommit(false);
+            stmt.executeUpdate("INSERT INTO " + table + " VALUES (100)");
+            // Intentionally do not commit before close().
+        }
+        try (Connection reader = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement stmt = reader.createStatement()) {
+            assertEquals(0L, queryLong(stmt, "SELECT count() FROM " + table));
+        }
+
+        // 2. Read-only transaction blocks writes with SQLState 42501 (READ_ONLY).
+        try (Connection roConn = DriverManager.getConnection(jdbcBaseUrl + "/default?readOnly=true");
+             Statement stmt = roConn.createStatement()) {
+            roConn.setAutoCommit(false);
+            assertEquals(0L, queryLong(stmt, "SELECT count() FROM " + table));
+            SQLException writeEx = assertThrows(SQLException.class,
+                    () -> stmt.executeUpdate("INSERT INTO " + table + " VALUES (101)"));
+            assertEquals("42501", writeEx.getSQLState());
+            roConn.rollback();
+            roConn.setAutoCommit(true);
+        }
+
+        // 3. Expired session fails honestly (SQLState 25000) instead of silently auto-committing.
+        try (Connection shortConn = DriverManager.getConnection(jdbcBaseUrl + "/default?sessionTimeout=1");
+             Statement stmt = shortConn.createStatement()) {
+            shortConn.setAutoCommit(false);
+            stmt.executeUpdate("INSERT INTO " + table + " VALUES (200)");
+            Thread.sleep(1300);
+            SQLException expiredEx = assertThrows(SQLException.class,
+                    () -> stmt.executeUpdate("INSERT INTO " + table + " VALUES (201)"));
+            assertEquals("25000", expiredEx.getSQLState());
+        }
+        try (Connection reader = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement stmt = reader.createStatement()) {
+            assertEquals(0L, queryLong(stmt, "SELECT count() FROM " + table));
+        }
+    }
+
+    private static long queryLong(Statement stmt, String sql) throws SQLException {
+        try (ResultSet rs = stmt.executeQuery(sql)) {
+            assertTrue(rs.next());
+            return rs.getLong(1);
         }
     }
 

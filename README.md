@@ -26,6 +26,7 @@ Connect **JetBrains DataGrip**, **DBeaver**, **Apache Spark**, **Tableau**, **Me
 - **Zero runtime dependencies** — one self-contained JAR (~90 KB) with no shading conflicts; requires only Java 11+.
 - **Full SQL IDE introspection** — implements `DatabaseMetaData` over `system.database_catalog`, `system.table_catalog`, `system.column_catalog`, `system.procedures`, and `system.sql_functions` for DataGrip and DBeaver.
 - **O(1)-memory streaming results** — streams rows lazily over `tsv_with_column_names_and_types` with exact `NULL`, escape, `Decimal` scale, `DateTime64`, `UInt64`, and `NaN`/`Inf` handling.
+- **Real ACID transactions & savepoints** — full JDBC `setAutoCommit(false)`, `commit()`, `rollback()`, `Savepoint`, and `READ ONLY` transactions backed by CoordinatorDB's stateful HTTP sessions and MVCC Snapshot Isolation (`TRANSACTION_REPEATABLE_READ`), ready for Spring `@Transactional`, Flyway, Liquibase, and DataGrip manual-tx mode.
 - **Fast batch inserts** — automatically coalesces `PreparedStatement` `INSERT INTO ... VALUES (?, ...)` batches into multi-row inserts to avoid `TOO_MANY_PARTS` on `MergeColumns` tables.
 - **Security built in** — supports HTTP Basic authentication (`users.xml`), HTTPS reverse proxies, custom PEM CA bundles (`sslCa`), and `readOnly=true` enforcement via HTTP `GET`.
 
@@ -126,6 +127,27 @@ ds.setUser("analyst");
 ds.setPassword("secret");
 ```
 
+### ACID Transactions & Savepoints
+
+```java
+conn.setAutoCommit(false); // Opens a stateful HTTP session and executes BEGIN
+try (Statement stmt = conn.createStatement()) {
+    stmt.executeUpdate("INSERT INTO events VALUES (1, 'purchase', 19.99)");
+    Savepoint sp = conn.setSavepoint("optional_step");
+    stmt.executeUpdate("INSERT INTO events VALUES (2, 'discarded', 9.99)");
+    conn.rollback(sp);
+    conn.releaseSavepoint(sp);
+    conn.commit();
+} catch (SQLException e) {
+    conn.rollback();
+    throw e;
+} finally {
+    conn.setAutoCommit(true); // Closes the server HTTP session cleanly
+}
+```
+
+> **Strict JDBC 4.2 semantics:** `commit()`, `rollback()`, and `setSavepoint()` throw `SQLException` (`25000`) when `autoCommit == true`. `setTransactionIsolation` enforces CoordinatorDB's MVCC Snapshot Isolation (`TRANSACTION_REPEATABLE_READ`) and rejects `TRANSACTION_SERIALIZABLE` / `TRANSACTION_NONE` with `SQLFeatureNotSupportedException`. Connecting to an older server without HTTP session support causes `setAutoCommit(false)` to throw `SQLFeatureNotSupportedException` instead of silently simulating transactions.
+
 ---
 
 ## JDBC URL & Connection Properties
@@ -146,7 +168,8 @@ jdbc:coordinatordb:https://host[:port][/database][?key=value&...]
 | `sslVerify` | `ssl_verify` | `true` | Verify TLS server certificates (set `false` only for local dev proxies). |
 | `connectTimeout` | `connect_timeout` | `10000` | HTTP connection timeout in milliseconds. |
 | `socketTimeout` | `queryTimeout` | `0` | Per-query read timeout in milliseconds (`0` = unlimited). |
-| `readOnly` | `read_only` | `false` | Send queries over HTTP `GET` so CoordinatorDB enforces read-only execution (`403 READ_ONLY` on writes). |
+| `sessionTimeout` | `session_timeout` | `60` | Idle timeout in seconds for transactional HTTP sessions opened by `setAutoCommit(false)`. |
+| `readOnly` | `read_only` | `false` | Send queries over HTTP `GET` (and `BEGIN READ ONLY` in transactions) so CoordinatorDB enforces read-only execution (`403 READ_ONLY` on writes). |
 | `pathPrefix` | `path_prefix` | *(empty)* | Optional URL path prefix when CoordinatorDB is behind an HTTPS reverse proxy (e.g. `/coordinatordb`). |
 | `clientName` | `client_name` | `coordinatordb-jdbc/<version>` | Custom `User-Agent` header recorded in `system.client_connections`. |
 

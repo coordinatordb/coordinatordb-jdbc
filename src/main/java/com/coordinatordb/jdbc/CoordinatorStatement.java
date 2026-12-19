@@ -77,21 +77,34 @@ class CoordinatorStatement implements Statement {
 
         String useDb = SqlUtils.parseUseDatabase(sql);
         if (useDb != null) {
-            verifyDatabaseExists(useDb);
+            if (connection.isInSession()) {
+                int timeoutMs = queryTimeoutSeconds > 0 ? queryTimeoutSeconds * 1000 : 0;
+                try (CoordinatorHttpClient.HttpQueryResponse resp = connection.executeSql(
+                        "USE " + SqlUtils.quoteIdentifier(useDb),
+                        Collections.emptyMap(),
+                        timeoutMs,
+                        activeRequest
+                )) {
+                    if (resp.body != null) {
+                        resp.body.readAllBytes();
+                    }
+                } catch (java.io.IOException e) {
+                    throw CoordinatorExceptions.connectionFailed("Failed to read USE response: " + e.getMessage(), e);
+                }
+            } else {
+                verifyDatabaseExists(useDb);
+            }
             connection.setCurrentDatabase(useDb);
             currentUpdateCount = 0;
             return false;
         }
 
         String preparedSql = SqlUtils.prepareForTsvWithTypes(sql);
-        boolean useGet = connection.isReadOnly();
         int timeoutMs = queryTimeoutSeconds > 0 ? queryTimeoutSeconds * 1000 : 0;
 
-        CoordinatorHttpClient.HttpQueryResponse response = connection.getHttpClient().execute(
-                connection.getCurrentDatabase(),
+        CoordinatorHttpClient.HttpQueryResponse response = connection.executeSql(
                 preparedSql,
                 queryParams,
-                useGet,
                 timeoutMs,
                 activeRequest
         );

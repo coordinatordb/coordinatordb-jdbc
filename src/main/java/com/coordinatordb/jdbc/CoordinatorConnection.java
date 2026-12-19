@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLClientInfoException;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLWarning;
 import java.sql.SQLXML;
 import java.sql.Savepoint;
@@ -19,20 +20,34 @@ import java.sql.Struct;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * JDBC {@link Connection} over CoordinatorDB's stateless HTTP SQL API.
+ * JDBC {@link Connection} over CoordinatorDB's HTTP SQL API.
+ *
+ * <p>Uses stateless HTTP requests while {@code autoCommit == true}, and switches to a
+ * server-side stateful HTTP session ({@code session_id}) with real MVCC Snapshot Isolation
+ * transactions and savepoints when {@code setAutoCommit(false)} is called.
  */
 final class CoordinatorConnection implements Connection {
+
+    private static final int ERROR_CODE_INVALID_ARGUMENT = 1012;
 
     private final CoordinatorConfig config;
     private final CoordinatorHttpClient httpClient;
     private final Properties clientInfo = new Properties();
+    private final Object sessionLock = new Object();
+    private final AtomicInteger savepointSeq = new AtomicInteger(0);
 
     private volatile String currentDatabase;
+    private volatile String txStartDatabase;
     private volatile boolean readOnly;
     private volatile boolean autoCommit = true;
+    private volatile String sessionId;
+    private volatile boolean txActive = false;
     private volatile boolean closed = false;
     private volatile int networkTimeoutMillis;
     private volatile CoordinatorDatabaseMetaData metaData;
@@ -60,6 +75,160 @@ final class CoordinatorConnection implements Connection {
     void setCurrentDatabase(String database) {
         if (database != null && !database.isBlank()) {
             this.currentDatabase = database.trim();
+        }
+    }
+
+    boolean isInSession() {
+        return !autoCommit && sessionId != null;
+    }
+
+    /**
+     * Executes a SQL statement using either stateless HTTP ({@code autoCommit == true})
+     * or the active stateful HTTP session ({@code autoCommit == false}), lazily starting
+     * a transaction after a previous {@code commit()} / {@code rollback()} when needed.
+     */
+    CoordinatorHttpClient.HttpQueryResponse executeSql(
+            String sql,
+            Map<String, String> queryParams,
+            int timeoutMillis,
+            CompletableFuture<?>[] activeFutureHolder
+    ) throws SQLException {
+        if (autoCommit) {
+            return httpClient.execute(
+                    currentDatabase,
+                    sql,
+                    queryParams,
+                    null,
+                    readOnly,
+                    timeoutMillis,
+                    activeFutureHolder,
+                    null
+            );
+        }
+
+        String activeSessionId;
+        synchronized (sessionLock) {
+            checkOpen();
+            if (!txActive && !SqlUtils.isTransactionBoundary(sql)) {
+                beginTransactionOnSessionLocked(sessionId, true, timeoutMillis);
+            }
+            activeSessionId = sessionId;
+        }
+
+        boolean useGet = readOnly && SqlUtils.isReadOnlyQuery(sql);
+        CoordinatorHttpClient.SessionOptions sessionOpts = new CoordinatorHttpClient.SessionOptions(
+                activeSessionId,
+                config.getSessionTimeoutSeconds(),
+                true
+        );
+        Boolean[] inTxSink = new Boolean[1];
+        try {
+            return httpClient.execute(
+                    null,
+                    sql,
+                    queryParams,
+                    sessionOpts,
+                    useGet,
+                    timeoutMillis,
+                    activeFutureHolder,
+                    inTxSink
+            );
+        } finally {
+            syncTransactionState(inTxSink[0]);
+        }
+    }
+
+    private void syncTransactionState(Boolean serverInTx) {
+        if (serverInTx != null) {
+            synchronized (sessionLock) {
+                if (!autoCommit) {
+                    this.txActive = serverInTx;
+                }
+            }
+        }
+    }
+
+    private void beginTransactionOnSessionLocked(String sid, boolean sessionCheck, int timeoutMillis) throws SQLException {
+        String beginSql = readOnly ? "BEGIN READ ONLY" : "BEGIN";
+        CoordinatorHttpClient.SessionOptions opts = new CoordinatorHttpClient.SessionOptions(
+                sid,
+                config.getSessionTimeoutSeconds(),
+                sessionCheck
+        );
+        Boolean[] inTxSink = new Boolean[1];
+        CoordinatorHttpClient.HttpQueryResponse resp = null;
+        try {
+            resp = httpClient.execute(
+                    sessionCheck ? null : currentDatabase,
+                    beginSql,
+                    Collections.emptyMap(),
+                    opts,
+                    false,
+                    timeoutMillis,
+                    null,
+                    inTxSink
+            );
+        } catch (SQLException e) {
+            if (!sessionCheck && isUnsupportedHttpSessionsError(e)) {
+                throw new SQLFeatureNotSupportedException(
+                        "CoordinatorDB server does not support HTTP sessions; upgrade CoordinatorDB or keep autoCommit=true",
+                        "0A000",
+                        e
+                );
+            }
+            throw e;
+        } finally {
+            drainQuietly(resp);
+        }
+        this.txStartDatabase = currentDatabase;
+        this.txActive = inTxSink[0] != null ? inTxSink[0] : true;
+    }
+
+    private void executeSessionControlLocked(String sql) throws SQLException {
+        CoordinatorHttpClient.SessionOptions opts = new CoordinatorHttpClient.SessionOptions(
+                sessionId,
+                config.getSessionTimeoutSeconds(),
+                true
+        );
+        Boolean[] inTxSink = new Boolean[1];
+        CoordinatorHttpClient.HttpQueryResponse resp = null;
+        try {
+            resp = httpClient.execute(
+                    null,
+                    sql,
+                    Collections.emptyMap(),
+                    opts,
+                    false,
+                    networkTimeoutMillis,
+                    null,
+                    inTxSink
+            );
+        } finally {
+            drainQuietly(resp);
+            if (inTxSink[0] != null) {
+                this.txActive = inTxSink[0];
+            }
+        }
+    }
+
+    private static boolean isUnsupportedHttpSessionsError(SQLException e) {
+        if (e.getErrorCode() != ERROR_CODE_INVALID_ARGUMENT) {
+            return false;
+        }
+        String msg = e.getMessage();
+        return msg != null && msg.contains("Unknown HTTP parameter") && msg.contains("session_id");
+    }
+
+    private static void drainQuietly(CoordinatorHttpClient.HttpQueryResponse resp) {
+        if (resp == null) {
+            return;
+        }
+        try (CoordinatorHttpClient.HttpQueryResponse toClose = resp) {
+            if (toClose.body != null) {
+                toClose.body.readAllBytes();
+            }
+        } catch (Exception ignored) {
+            // Response body already closed or empty.
         }
     }
 
@@ -137,8 +306,37 @@ final class CoordinatorConnection implements Connection {
 
     @Override
     public void setAutoCommit(boolean autoCommit) throws SQLException {
-        checkOpen();
-        this.autoCommit = autoCommit;
+        synchronized (sessionLock) {
+            checkOpen();
+            if (this.autoCommit == autoCommit) {
+                return;
+            }
+            if (!autoCommit) {
+                String newSessionId = UUID.randomUUID().toString();
+                beginTransactionOnSessionLocked(newSessionId, false, networkTimeoutMillis);
+                this.sessionId = newSessionId;
+                this.autoCommit = false;
+            } else {
+                String oldSessionId = this.sessionId;
+                SQLException commitFailure = null;
+                if (this.txActive && oldSessionId != null) {
+                    try {
+                        executeSessionControlLocked("COMMIT");
+                    } catch (SQLException e) {
+                        commitFailure = e;
+                    }
+                }
+                this.autoCommit = true;
+                this.txActive = false;
+                this.sessionId = null;
+                if (oldSessionId != null) {
+                    httpClient.closeSession(oldSessionId, config.getConnectTimeoutMillis());
+                }
+                if (commitFailure != null) {
+                    throw commitFailure;
+                }
+            }
+        }
     }
 
     @Override
@@ -149,18 +347,52 @@ final class CoordinatorConnection implements Connection {
 
     @Override
     public void commit() throws SQLException {
-        checkOpen();
-        // Stateless HTTP executes each statement atomically; single-request BEGIN;...;COMMIT; is supported via SQL.
+        synchronized (sessionLock) {
+            checkOpen();
+            if (autoCommit) {
+                throw new SQLException("Cannot call commit() when auto-commit is enabled", "25000");
+            }
+            if (!txActive) {
+                return;
+            }
+            executeSessionControlLocked("COMMIT");
+            this.txActive = false;
+        }
     }
 
     @Override
     public void rollback() throws SQLException {
-        checkOpen();
+        synchronized (sessionLock) {
+            checkOpen();
+            if (autoCommit) {
+                throw new SQLException("Cannot call rollback() when auto-commit is enabled", "25000");
+            }
+            if (!txActive) {
+                return;
+            }
+            executeSessionControlLocked("ROLLBACK");
+            this.txActive = false;
+            if (this.txStartDatabase != null) {
+                this.currentDatabase = this.txStartDatabase;
+            }
+        }
     }
 
     @Override
     public void close() {
-        closed = true;
+        String oldSessionId;
+        synchronized (sessionLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            oldSessionId = this.sessionId;
+            this.sessionId = null;
+            this.txActive = false;
+        }
+        if (oldSessionId != null) {
+            httpClient.closeSession(oldSessionId, config.getConnectTimeoutMillis());
+        }
     }
 
     @Override
@@ -181,8 +413,16 @@ final class CoordinatorConnection implements Connection {
 
     @Override
     public void setReadOnly(boolean readOnly) throws SQLException {
-        checkOpen();
-        this.readOnly = readOnly;
+        synchronized (sessionLock) {
+            checkOpen();
+            if (this.readOnly == readOnly) {
+                return;
+            }
+            if (!autoCommit && txActive && sessionId != null) {
+                executeSessionControlLocked(readOnly ? "SET TRANSACTION READ ONLY" : "SET TRANSACTION READ WRITE");
+            }
+            this.readOnly = readOnly;
+        }
     }
 
     @Override
@@ -192,10 +432,7 @@ final class CoordinatorConnection implements Connection {
 
     @Override
     public void setCatalog(String catalog) throws SQLException {
-        checkOpen();
-        if (catalog != null && !catalog.isBlank()) {
-            this.currentDatabase = catalog.trim();
-        }
+        switchDatabase(catalog);
     }
 
     @Override
@@ -206,9 +443,23 @@ final class CoordinatorConnection implements Connection {
 
     @Override
     public void setSchema(String schema) throws SQLException {
-        checkOpen();
-        if (schema != null && !schema.isBlank()) {
-            this.currentDatabase = schema.trim();
+        switchDatabase(schema);
+    }
+
+    private void switchDatabase(String database) throws SQLException {
+        synchronized (sessionLock) {
+            checkOpen();
+            if (database == null || database.isBlank()) {
+                return;
+            }
+            String trimmed = database.trim();
+            if (trimmed.equals(this.currentDatabase)) {
+                return;
+            }
+            if (!autoCommit && sessionId != null) {
+                executeSessionControlLocked("USE " + SqlUtils.quoteIdentifier(trimmed));
+            }
+            this.currentDatabase = trimmed;
         }
     }
 
@@ -221,17 +472,26 @@ final class CoordinatorConnection implements Connection {
     @Override
     public void setTransactionIsolation(int level) throws SQLException {
         checkOpen();
-        if (level != TRANSACTION_NONE && level != TRANSACTION_READ_UNCOMMITTED
-                && level != TRANSACTION_READ_COMMITTED && level != TRANSACTION_REPEATABLE_READ
-                && level != TRANSACTION_SERIALIZABLE) {
-            throw CoordinatorExceptions.invalidArgument("Invalid transaction isolation level: " + level);
+        switch (level) {
+            case TRANSACTION_READ_UNCOMMITTED:
+            case TRANSACTION_READ_COMMITTED:
+            case TRANSACTION_REPEATABLE_READ:
+                // CoordinatorDB MVCC Snapshot Isolation satisfies READ UNCOMMITTED,
+                // READ COMMITTED, and REPEATABLE READ without weakening guarantees.
+                return;
+            case TRANSACTION_SERIALIZABLE:
+                throw CoordinatorExceptions.unsupported("TRANSACTION_SERIALIZABLE (CoordinatorDB provides MVCC Snapshot Isolation / REPEATABLE READ)");
+            case TRANSACTION_NONE:
+                throw CoordinatorExceptions.unsupported("TRANSACTION_NONE");
+            default:
+                throw CoordinatorExceptions.invalidArgument("Invalid transaction isolation level: " + level);
         }
     }
 
     @Override
     public int getTransactionIsolation() throws SQLException {
         checkOpen();
-        return TRANSACTION_NONE;
+        return TRANSACTION_REPEATABLE_READ;
     }
 
     @Override
@@ -318,7 +578,7 @@ final class CoordinatorConnection implements Connection {
 
     @Override
     public void abort(Executor executor) {
-        closed = true;
+        close();
     }
 
     @Override
@@ -364,12 +624,83 @@ final class CoordinatorConnection implements Connection {
         }
     }
 
-    // --- Unsupported LOB / Savepoint / Struct / Array factory methods ---
+    // --- Savepoints ---
 
-    @Override public Savepoint setSavepoint() throws SQLException { throw CoordinatorExceptions.unsupported("savepoints"); }
-    @Override public Savepoint setSavepoint(String name) throws SQLException { throw CoordinatorExceptions.unsupported("savepoints"); }
-    @Override public void rollback(Savepoint savepoint) throws SQLException { throw CoordinatorExceptions.unsupported("savepoints"); }
-    @Override public void releaseSavepoint(Savepoint savepoint) throws SQLException { throw CoordinatorExceptions.unsupported("savepoints"); }
+    @Override
+    public Savepoint setSavepoint() throws SQLException {
+        synchronized (sessionLock) {
+            checkOpen();
+            if (autoCommit) {
+                throw new SQLException("Cannot create a savepoint when auto-commit is enabled", "25000");
+            }
+            if (!txActive) {
+                beginTransactionOnSessionLocked(sessionId, true, networkTimeoutMillis);
+            }
+            int id = savepointSeq.incrementAndGet();
+            CoordinatorSavepoint sp = new CoordinatorSavepoint(this, id);
+            executeSessionControlLocked("SAVEPOINT " + sp.getSqlIdentifier());
+            return sp;
+        }
+    }
+
+    @Override
+    public Savepoint setSavepoint(String name) throws SQLException {
+        synchronized (sessionLock) {
+            checkOpen();
+            if (autoCommit) {
+                throw new SQLException("Cannot create a savepoint when auto-commit is enabled", "25000");
+            }
+            if (name == null || name.isBlank()) {
+                throw CoordinatorExceptions.invalidArgument("Savepoint name must not be null or empty");
+            }
+            if (!txActive) {
+                beginTransactionOnSessionLocked(sessionId, true, networkTimeoutMillis);
+            }
+            CoordinatorSavepoint sp = new CoordinatorSavepoint(this, name);
+            executeSessionControlLocked("SAVEPOINT " + sp.getSqlIdentifier());
+            return sp;
+        }
+    }
+
+    @Override
+    public void rollback(Savepoint savepoint) throws SQLException {
+        synchronized (sessionLock) {
+            checkOpen();
+            if (autoCommit) {
+                throw new SQLException("Cannot roll back to a savepoint when auto-commit is enabled", "25000");
+            }
+            CoordinatorSavepoint sp = validateSavepoint(savepoint);
+            if (!txActive) {
+                throw new SQLException("No active transaction for savepoint rollback", "25000");
+            }
+            executeSessionControlLocked("ROLLBACK TO SAVEPOINT " + sp.getSqlIdentifier());
+        }
+    }
+
+    @Override
+    public void releaseSavepoint(Savepoint savepoint) throws SQLException {
+        synchronized (sessionLock) {
+            checkOpen();
+            if (autoCommit) {
+                throw new SQLException("Cannot release a savepoint when auto-commit is enabled", "25000");
+            }
+            CoordinatorSavepoint sp = validateSavepoint(savepoint);
+            if (!txActive) {
+                throw new SQLException("No active transaction for savepoint release", "25000");
+            }
+            executeSessionControlLocked("RELEASE SAVEPOINT " + sp.getSqlIdentifier());
+        }
+    }
+
+    private CoordinatorSavepoint validateSavepoint(Savepoint savepoint) throws SQLException {
+        if (!(savepoint instanceof CoordinatorSavepoint) || !((CoordinatorSavepoint) savepoint).belongsTo(this)) {
+            throw CoordinatorExceptions.invalidArgument("Savepoint does not belong to this CoordinatorDB connection");
+        }
+        return (CoordinatorSavepoint) savepoint;
+    }
+
+    // --- Unsupported LOB / Struct / Array factory methods ---
+
     @Override public Clob createClob() throws SQLException { throw CoordinatorExceptions.unsupported("createClob"); }
     @Override public Blob createBlob() throws SQLException { throw CoordinatorExceptions.unsupported("createBlob"); }
     @Override public NClob createNClob() throws SQLException { throw CoordinatorExceptions.unsupported("createNClob"); }
