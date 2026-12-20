@@ -58,17 +58,14 @@ class CoordinatorTransactionTest {
     @Test
     void validatesTransactionIsolationLevels() throws Exception {
         try (Connection conn = DriverManager.getConnection("jdbc:coordinatordb://127.0.0.1:1/default")) {
-            // MVCC Snapshot Isolation satisfies READ_UNCOMMITTED, READ_COMMITTED, and REPEATABLE_READ.
-            conn.setTransactionIsolation(Connection.TRANSACTION_READ_UNCOMMITTED);
-            assertEquals(Connection.TRANSACTION_REPEATABLE_READ, conn.getTransactionIsolation());
-
-            conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            assertEquals(Connection.TRANSACTION_REPEATABLE_READ, conn.getTransactionIsolation());
-
+            // Only MVCC Snapshot Isolation (REPEATABLE_READ) is supported; all other JDBC levels are rejected explicitly.
             conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
             assertEquals(Connection.TRANSACTION_REPEATABLE_READ, conn.getTransactionIsolation());
 
-            // SERIALIZABLE and TRANSACTION_NONE must not be silently accepted.
+            assertThrows(SQLFeatureNotSupportedException.class,
+                    () -> conn.setTransactionIsolation(Connection.TRANSACTION_READ_UNCOMMITTED));
+            assertThrows(SQLFeatureNotSupportedException.class,
+                    () -> conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED));
             assertThrows(SQLFeatureNotSupportedException.class,
                     () -> conn.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE));
             assertThrows(SQLFeatureNotSupportedException.class,

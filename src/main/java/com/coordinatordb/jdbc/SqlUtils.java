@@ -15,8 +15,11 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -38,6 +41,13 @@ final class SqlUtils {
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ISO_LOCAL_DATE;
     private static final DateTimeFormatter TIME_SEC_FMT = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
     private static final DateTimeFormatter TIMESTAMP_SEC_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT);
+
+    private static final BigInteger MIN_INT64 = BigInteger.valueOf(Long.MIN_VALUE);
+    private static final BigInteger MAX_INT64 = BigInteger.valueOf(Long.MAX_VALUE);
+    private static final BigInteger MAX_UINT64 = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
+    private static final BigInteger MIN_INT128 = BigInteger.ONE.shiftLeft(127).negate();
+    private static final BigInteger MAX_INT128 = BigInteger.ONE.shiftLeft(127).subtract(BigInteger.ONE);
+    private static final BigInteger MAX_UINT128 = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE);
 
     private SqlUtils() {
     }
@@ -81,7 +91,7 @@ final class SqlUtils {
             }
             return containsTopLevelKeyword(sql, "RETURNING");
         }
-        if ("INSERT".equals(kw) || "UPDATE".equals(kw) || "DELETE".equals(kw)) {
+        if ("INSERT".equals(kw) || "REPLACE".equals(kw) || "UPDATE".equals(kw) || "DELETE".equals(kw) || "MERGE".equals(kw)) {
             return containsTopLevelKeyword(sql, "RETURNING");
         }
         return RESULT_KEYWORDS.contains(kw);
@@ -126,6 +136,11 @@ final class SqlUtils {
             StringBuilder sb = new StringBuilder();
             while (end < len) {
                 char c = sql.charAt(end);
+                if (c == '\\' && end + 1 < len) {
+                    sb.append(sql.charAt(end + 1));
+                    end += 2;
+                    continue;
+                }
                 if (c == quote) {
                     if (end + 1 < len && sql.charAt(end + 1) == quote) {
                         sb.append(quote);
@@ -160,6 +175,7 @@ final class SqlUtils {
 
     /**
      * Returns {@code true} if the SQL statement already ends with a {@code FORMAT <identifier>} clause.
+     * Avoids false positives on table aliases like {@code SELECT * FROM format t}.
      */
     static boolean hasTrailingFormatClause(String sql) {
         List<String> tokens = extractTrailingWordTokens(sql);
@@ -167,7 +183,18 @@ final class SqlUtils {
             return false;
         }
         String secondLast = tokens.get(tokens.size() - 2);
-        return "FORMAT".equalsIgnoreCase(secondLast);
+        if (!"FORMAT".equalsIgnoreCase(secondLast)) {
+            return false;
+        }
+        if (tokens.size() >= 3) {
+            String prev = tokens.get(tokens.size() - 3).toUpperCase(Locale.ROOT);
+            if ("FROM".equals(prev) || "JOIN".equals(prev) || "INTO".equals(prev)
+                    || "TABLE".equals(prev) || "SELECT".equals(prev) || ",".equals(prev)) {
+                return false;
+            }
+        }
+        String name = tokens.get(tokens.size() - 1);
+        return !name.isEmpty() && isWordStart(name.charAt(0));
     }
 
     /**
@@ -230,8 +257,8 @@ final class SqlUtils {
             char c = sql.charAt(i);
             if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 i = skipLineComment(sql, i + 2, len);
-            } else if (c == '#') {
-                i = skipLineComment(sql, i + 1, len);
+            } else if (c == '#' && i + 1 < len && (sql.charAt(i + 1) == '!' || sql.charAt(i + 1) == ' ')) {
+                i = skipLineComment(sql, i + 2, len);
             } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
                 i = skipBlockComment(sql, i + 2, len);
             } else if (c == '\'' || c == '"' || c == '`') {
@@ -266,8 +293,11 @@ final class SqlUtils {
             return ((Boolean) value) ? "true" : "false";
         }
         if (value instanceof Byte || value instanceof Short || value instanceof Integer
-                || value instanceof Long || value instanceof BigInteger) {
+                || value instanceof Long) {
             return value.toString();
+        }
+        if (value instanceof BigInteger) {
+            return formatBigIntegerLiteral((BigInteger) value);
         }
         if (value instanceof Float) {
             float f = (Float) value;
@@ -290,7 +320,7 @@ final class SqlUtils {
             return Double.toString(d);
         }
         if (value instanceof BigDecimal) {
-            return ((BigDecimal) value).toPlainString();
+            return formatDecimalLiteral((BigDecimal) value);
         }
         if (value instanceof Date) {
             return "to_date('" + ((Date) value).toLocalDate().format(DATE_FMT) + "')";
@@ -299,7 +329,13 @@ final class SqlUtils {
             return "to_date('" + ((LocalDate) value).format(DATE_FMT) + "')";
         }
         if (value instanceof Time) {
-            return "CAST('" + ((Time) value).toLocalTime().format(TIME_SEC_FMT) + "' AS Time)";
+            Time t = (Time) value;
+            long ms = Math.floorMod(t.getTime(), 1000L);
+            if (ms == 0) {
+                return "CAST('" + t.toLocalTime().format(TIME_SEC_FMT) + "' AS Time)";
+            }
+            String frac = String.format(Locale.ROOT, "%03d", ms);
+            return "CAST('" + t.toLocalTime().format(TIME_SEC_FMT) + "." + frac + "' AS Time64(3))";
         }
         if (value instanceof LocalTime) {
             LocalTime lt = (LocalTime) value;
@@ -330,6 +366,15 @@ final class SqlUtils {
         if (value instanceof byte[]) {
             return formatByteArray((byte[]) value);
         }
+        if (value instanceof Collection<?>) {
+            return formatCollectionLiteral((Collection<?>) value);
+        }
+        if (value instanceof Object[]) {
+            return formatArrayLiteral((Object[]) value);
+        }
+        if (value instanceof Map<?, ?>) {
+            return formatMapLiteral((Map<?, ?>) value);
+        }
         if (value instanceof CharSequence) {
             return quoteSqlString(value.toString());
         }
@@ -337,6 +382,93 @@ final class SqlUtils {
             return quoteSqlString(value.toString());
         }
         return quoteSqlString(value.toString());
+    }
+
+    private static String formatBigIntegerLiteral(BigInteger n) {
+        if ((n.compareTo(MIN_INT64) >= 0 && n.compareTo(MAX_INT64) <= 0)
+                || (n.signum() >= 0 && n.compareTo(MAX_UINT64) <= 0)) {
+            return n.toString();
+        }
+        String s = n.toString();
+        if (n.signum() < 0) {
+            return n.compareTo(MIN_INT128) >= 0 ? "to_int128('" + s + "')" : "to_int256('" + s + "')";
+        }
+        if (n.compareTo(MAX_INT128) <= 0) {
+            return "to_int128('" + s + "')";
+        }
+        if (n.compareTo(MAX_UINT128) <= 0) {
+            return "to_uint128('" + s + "')";
+        }
+        return "to_uint256('" + s + "')";
+    }
+
+    private static String formatDecimalLiteral(BigDecimal bd) {
+        String plain = bd.toPlainString();
+        int digits = 0;
+        int scale = 0;
+        boolean afterDot = false;
+        for (int i = 0; i < plain.length(); i++) {
+            char c = plain.charAt(i);
+            if (c == '.') {
+                afterDot = true;
+            } else if (c >= '0' && c <= '9') {
+                digits++;
+                if (afterDot) {
+                    scale++;
+                }
+            }
+        }
+        if (digits <= 15) {
+            return plain;
+        }
+        int prec = Math.max(digits, scale + 1);
+        return "CAST('" + plain + "' AS Decimal(" + prec + ", " + scale + "))";
+    }
+
+    private static String formatCollectionLiteral(Collection<?> col) throws SQLException {
+        StringBuilder sb = new StringBuilder("[");
+        boolean first = true;
+        for (Object elem : col) {
+            if (!first) {
+                sb.append(", ");
+            }
+            sb.append(formatLiteral(elem));
+            first = false;
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static String formatArrayLiteral(Object[] arr) throws SQLException {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < arr.length; i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(formatLiteral(arr[i]));
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static String formatMapLiteral(Map<?, ?> map) throws SQLException {
+        if (map.isEmpty()) {
+            return "map()";
+        }
+        List<String[]> pairs = new ArrayList<>(map.size());
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            pairs.add(new String[]{formatLiteral(entry.getKey()), formatLiteral(entry.getValue())});
+        }
+        pairs.sort(Comparator.comparing(a -> a[0]));
+        StringBuilder sb = new StringBuilder("map(");
+        for (int i = 0; i < pairs.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(pairs.get(i)[0]).append(", ").append(pairs.get(i)[1]);
+        }
+        sb.append(')');
+        return sb.toString();
     }
 
     /**
@@ -440,12 +572,12 @@ final class SqlUtils {
         String base = ldt.format(TIMESTAMP_SEC_FMT);
         int nanos = ldt.getNano();
         if (nanos == 0) {
-            return "CAST('" + base + "' AS DateTime)";
+            return "CAST('" + base + "' AS DateTime('UTC'))";
         }
         if (nanos % 1_000 == 0) {
-            return "CAST('" + base + "." + formatFractionalNanos(nanos, 6) + "' AS DateTime64(6))";
+            return "CAST('" + base + "." + formatFractionalNanos(nanos, 6) + "' AS DateTime64(6, 'UTC'))";
         }
-        return "CAST('" + base + "." + formatFractionalNanos(nanos, 9) + "' AS DateTime64(9))";
+        return "CAST('" + base + "." + formatFractionalNanos(nanos, 9) + "' AS DateTime64(9, 'UTC'))";
     }
 
     private static String formatInstant(Instant instant) {
@@ -653,8 +785,8 @@ final class SqlUtils {
                 i++;
             } else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 i = skipLineComment(sql, i + 2, len);
-            } else if (c == '#') {
-                i = skipLineComment(sql, i + 1, len);
+            } else if (c == '#' && i + 1 < len && (sql.charAt(i + 1) == '!' || sql.charAt(i + 1) == ' ')) {
+                i = skipLineComment(sql, i + 2, len);
             } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
                 i = skipBlockComment(sql, i + 2, len);
             } else {
@@ -696,13 +828,7 @@ final class SqlUtils {
         if (start >= len || sql.charAt(start) != '$') {
             return 0;
         }
-        if (start + 1 < len && sql.charAt(start + 1) == '$') {
-            return start + 2;
-        }
-        if (start + 1 >= len || !isWordStart(sql.charAt(start + 1))) {
-            return 0;
-        }
-        int i = start + 2;
+        int i = start + 1;
         while (i < len && isWordPart(sql.charAt(i))) {
             i++;
         }
@@ -725,7 +851,9 @@ final class SqlUtils {
         int i = start + 1;
         while (i < len) {
             char c = sql.charAt(i);
-            if (c == '\\' && quote == '\'' && i + 1 < len) {
+            // CoordinatorDB's lexer interprets backslash escapes in single-quoted
+            // strings as well as double-quoted and backtick-quoted identifiers.
+            if (c == '\\' && i + 1 < len) {
                 i += 2;
                 continue;
             }
@@ -755,12 +883,14 @@ final class SqlUtils {
     /**
      * Quotes a SQL identifier safely using double quotes for CoordinatorDB statements
      * such as {@code SAVEPOINT}, {@code USE}, and {@code RELEASE SAVEPOINT}.
+     * Escapes both backslashes and double quotes because CoordinatorDB's lexer interprets
+     * backslash escapes inside {@code "..."} identifiers.
      */
     static String quoteIdentifier(String identifier) {
         if (identifier == null || identifier.isEmpty()) {
             return "\"\"";
         }
-        return "\"" + identifier.replace("\"", "\"\"") + "\"";
+        return "\"" + identifier.replace("\\", "\\\\").replace("\"", "\"\"") + "\"";
     }
 
     /**

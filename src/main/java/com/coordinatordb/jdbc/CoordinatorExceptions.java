@@ -4,6 +4,7 @@ import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLTimeoutException;
+import java.sql.SQLTransientConnectionException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -17,34 +18,62 @@ final class CoordinatorExceptions {
             Pattern.DOTALL
     );
 
+    // Canonical CoordinatorDB numeric error codes (spec/error_codes.json).
+    static final int CODE_SYNTAX_ERROR = 1001;
+    static final int CODE_UNKNOWN_TABLE = 1002;
+    static final int CODE_UNKNOWN_COLUMN = 1003;
+    static final int CODE_UNKNOWN_FUNCTION = 1004;
+    static final int CODE_UNKNOWN_DATABASE = 1006;
+    static final int CODE_INVALID_TRANSACTION_STATE = 1014;
+    static final int CODE_READ_ONLY = 1017;
+    static final int CODE_ACCESS_DENIED = 1018;
+    static final int CODE_UNSUPPORTED_FEATURE = 1020;
+    static final int CODE_AUTHENTICATION_REQUIRED = 1097;
+    static final int CODE_AUTHENTICATION_FAILED = 1098;
+    static final int CODE_TRANSACTION_CONFLICT = 1110;
+    static final int CODE_NO_METASTORE_QUORUM = 5009;
+    static final int CODE_NOT_METASTORE_LEADER = 5010;
+    static final int CODE_SHARD_FAILOVER_IN_PROGRESS = 5011;
+    static final int CODE_QUERY_WAS_CANCELLED = 6002;
+    static final int CODE_TOO_MANY_QUERIES = 6003;
+    static final int CODE_TOO_MANY_CONNECTIONS = 6004;
+    static final int CODE_TIMEOUT_EXCEEDED = 6005;
+
     private CoordinatorExceptions() {
     }
 
     static SQLException fromHttpError(int statusCode, String body) {
         String trimmed = body == null ? "" : body.trim();
-        int vendorCode = statusCode;
-        String errorName = "";
+        int vendorCode = 0;
         String message = trimmed.isEmpty() ? ("HTTP error " + statusCode) : trimmed;
 
         Matcher matcher = ENGINE_ERROR.matcher(trimmed);
         if (matcher.find()) {
-            vendorCode = parseIntSafe(matcher.group(1), statusCode);
-            errorName = matcher.group(2);
+            vendorCode = parseIntSafe(matcher.group(1), 0);
             message = trimmed;
         }
 
-        String sqlState = mapSqlState(statusCode, vendorCode, errorName);
-        if (statusCode == 504 || "TIMEOUT_EXCEEDED".equals(errorName)) {
+        String sqlState = mapSqlState(statusCode, vendorCode);
+        if (statusCode == 504 || vendorCode == CODE_TIMEOUT_EXCEEDED) {
             return new SQLTimeoutException(message, sqlState, vendorCode);
         }
-        if (statusCode == 401 || statusCode == 503) {
+        if (statusCode == 503 || vendorCode == CODE_TOO_MANY_QUERIES || vendorCode == CODE_TOO_MANY_CONNECTIONS) {
+            return new SQLTransientConnectionException(message, sqlState, vendorCode);
+        }
+        if (statusCode == 401 || vendorCode == CODE_AUTHENTICATION_REQUIRED || vendorCode == CODE_AUTHENTICATION_FAILED) {
             return new SQLNonTransientConnectionException(message, sqlState, vendorCode);
         }
         return new SQLException(message, sqlState, vendorCode);
     }
 
+    /** Pre-connect dial/DNS failure (SQLState 08001) — safe to fail over before bytes were sent. */
     static SQLException connectionFailed(String message, Throwable cause) {
         return new SQLNonTransientConnectionException(message, "08001", cause);
+    }
+
+    /** Post-connect I/O failure (SQLState 08006) — NOT safe to fail over mutating writes. */
+    static SQLException ioFailed(String message, Throwable cause) {
+        return new SQLNonTransientConnectionException(message, "08006", cause);
     }
 
     static SQLException timeout(String message, Throwable cause) {
@@ -63,35 +92,34 @@ final class CoordinatorExceptions {
         return new SQLFeatureNotSupportedException("Not supported by CoordinatorDB JDBC driver: " + feature, "0A000");
     }
 
-    private static String mapSqlState(int statusCode, int vendorCode, String errorName) {
-        switch (errorName) {
-            case "SYNTAX_ERROR":
+    private static String mapSqlState(int statusCode, int vendorCode) {
+        switch (vendorCode) {
+            case CODE_SYNTAX_ERROR:
                 return "42601";
-            case "UNKNOWN_TABLE":
-            case "UNKNOWN_DATABASE":
+            case CODE_UNKNOWN_TABLE:
+            case CODE_UNKNOWN_DATABASE:
                 return "42P01";
-            case "UNKNOWN_COLUMN":
-            case "UNKNOWN_IDENTIFIER":
+            case CODE_UNKNOWN_COLUMN:
                 return "42703";
-            case "UNKNOWN_FUNCTION":
+            case CODE_UNKNOWN_FUNCTION:
                 return "42883";
-            case "AUTHENTICATION_REQUIRED":
-            case "AUTHENTICATION_FAILED":
+            case CODE_AUTHENTICATION_REQUIRED:
+            case CODE_AUTHENTICATION_FAILED:
                 return "28000";
-            case "ACCESS_DENIED":
-            case "READ_ONLY":
+            case CODE_ACCESS_DENIED:
+            case CODE_READ_ONLY:
                 return "42501";
-            case "TRANSACTION_CONFLICT":
+            case CODE_TRANSACTION_CONFLICT:
                 return "40001";
-            case "INVALID_TRANSACTION_STATE":
+            case CODE_INVALID_TRANSACTION_STATE:
                 return "25000";
-            case "TIMEOUT_EXCEEDED":
-            case "QUERY_WAS_CANCELLED":
+            case CODE_TIMEOUT_EXCEEDED:
+            case CODE_QUERY_WAS_CANCELLED:
                 return "57014";
-            case "TOO_MANY_CONNECTIONS":
-            case "TOO_MANY_QUERIES":
+            case CODE_TOO_MANY_CONNECTIONS:
+            case CODE_TOO_MANY_QUERIES:
                 return "53300";
-            case "UNSUPPORTED_FEATURE":
+            case CODE_UNSUPPORTED_FEATURE:
                 return "0A000";
             default:
                 break;

@@ -92,6 +92,33 @@ class CoordinatorConfigTest {
         assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?connectTimeout=-1", null));
         assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?sessionTimeout=0", null));
         assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?sessionTimeout=-5", null));
+        assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?unknown_param=1", null));
+        assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?ssl_cert=/tmp/c.pem", null));
+        assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?ssl_key=/tmp/k.pem", null));
+        assertThrows(SQLException.class, () -> CoordinatorConfig.parse("jdbc:coordinatordb://localhost?ssl=false&ssl_cert=/tmp/c.pem&ssl_key=/tmp/k.pem", null));
+    }
+
+    @Test
+    void parsesPlusHttpsDurationsMtlsAndCustomHeaders() throws SQLException {
+        assertTrue(CoordinatorConfig.acceptsUrl("jdbc:coordinatordb+http://localhost:24702/default"));
+        assertTrue(CoordinatorConfig.acceptsUrl("jdbc:coordinatordb+https://db.example.com/analytics"));
+
+        CoordinatorConfig cfg = CoordinatorConfig.parse(
+                "jdbc:coordinatordb+https://db.example.com/analytics"
+                        + "?connect_timeout=1.5s&query_timeout=1m30s&session_timeout=2m"
+                        + "&ssl_cert=/etc/cdb/client.pem&ssl_key=/etc/cdb/client.key"
+                        + "&header.X-Tenant=acme",
+                null
+        );
+        assertEquals("https", cfg.getScheme());
+        assertTrue(cfg.isSsl());
+        assertEquals(443, cfg.getPort());
+        assertEquals(1500, cfg.getConnectTimeoutMillis());
+        assertEquals(90_000, cfg.getSocketTimeoutMillis());
+        assertEquals(120, cfg.getSessionTimeoutSeconds());
+        assertEquals("/etc/cdb/client.pem", cfg.getSslCert());
+        assertEquals("/etc/cdb/client.key", cfg.getSslKey());
+        assertEquals("acme", cfg.getHeaders().get("X-Tenant"));
     }
 
     @Test

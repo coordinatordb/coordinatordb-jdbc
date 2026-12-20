@@ -124,6 +124,16 @@ jobs:
       - name: Run unit and live integration tests & build JAR
         run: |
           set -euo pipefail
+          python3 -c '
+          import json
+          for p in (
+              "src/test/resources/spec/error_codes.json",
+              "src/test/resources/spec/formats.json",
+              "src/test/resources/spec/conformance.json",
+          ):
+              data = json.load(open(p, encoding="utf-8"))
+              assert data.get("spec_version"), f"{p} missing spec_version"
+          '
           ./mvnw -B clean package -Dcoordinatordb.binary="$PWD/coordinator-db"
 
       - name: Verify packaged JAR contents

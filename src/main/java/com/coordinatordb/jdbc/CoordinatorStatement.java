@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * JDBC {@link Statement} implementation over CoordinatorDB's HTTP SQL interface.
@@ -19,7 +20,8 @@ class CoordinatorStatement implements Statement {
 
     protected final CoordinatorConnection connection;
     protected final List<String> batchSql = new ArrayList<>();
-    protected final CompletableFuture<?>[] activeRequest = new CompletableFuture<?>[1];
+    protected final AtomicReference<CompletableFuture<?>> activeRequest = new AtomicReference<>();
+    protected final AtomicReference<AutoCloseable> activeStream = new AtomicReference<>();
 
     protected CoordinatorResultSet currentResultSet;
     protected long currentUpdateCount = -1;
@@ -100,6 +102,7 @@ class CoordinatorStatement implements Statement {
         }
 
         String preparedSql = SqlUtils.prepareForTsvWithTypes(sql);
+        boolean allowHeaderlessRawLine = preparedSql.equals(sql) && !SqlUtils.hasTrailingFormatClause(sql);
         int timeoutMs = queryTimeoutSeconds > 0 ? queryTimeoutSeconds * 1000 : 0;
 
         CoordinatorHttpClient.HttpQueryResponse response = connection.executeSql(
@@ -109,12 +112,22 @@ class CoordinatorStatement implements Statement {
                 activeRequest
         );
 
-        CoordinatorResultSet rs = CoordinatorResultSet.fromTsvStream(this, response, maxRows);
+        activeStream.set(response);
+        CoordinatorResultSet rs;
+        try {
+            rs = CoordinatorResultSet.fromTsvStream(this, response, maxRows, allowHeaderlessRawLine);
+        } catch (SQLException e) {
+            activeStream.compareAndSet(response, null);
+            throw e;
+        }
         if (rs != null) {
+            activeStream.set(rs);
+            connection.registerActiveSessionStream(rs);
             currentResultSet = rs;
             currentUpdateCount = -1;
             return true;
         } else {
+            activeStream.compareAndSet(response, null);
             currentResultSet = null;
             currentUpdateCount = 0;
             return false;
@@ -126,7 +139,7 @@ class CoordinatorStatement implements Statement {
                 + SqlUtils.quoteSqlString(dbName)
                 + "\nFORMAT " + SqlUtils.TSV_WITH_TYPES_FORMAT;
         CoordinatorHttpClient.HttpQueryResponse response = connection.getHttpClient().execute(
-                connection.getCurrentDatabase(),
+                "system",
                 checkSql,
                 Collections.emptyMap(),
                 true,
@@ -141,6 +154,8 @@ class CoordinatorStatement implements Statement {
     }
 
     void onResultSetClosed(CoordinatorResultSet rs) {
+        activeStream.compareAndSet(rs, null);
+        connection.releaseActiveSessionStream(rs);
         if (currentResultSet == rs) {
             currentResultSet = null;
             if (closeOnCompletion) {
@@ -202,9 +217,17 @@ class CoordinatorStatement implements Statement {
     @Override
     public void cancel() throws SQLException {
         checkOpen();
-        CompletableFuture<?> f = activeRequest[0];
+        CompletableFuture<?> f = activeRequest.get();
         if (f != null) {
             f.cancel(true);
+        }
+        AutoCloseable stream = activeStream.getAndSet(null);
+        if (stream != null) {
+            try {
+                stream.close();
+            } catch (Exception ignored) {
+                // Closing the active HTTP stream triggers server-side RequestResources::drop cancellation.
+            }
         }
     }
 

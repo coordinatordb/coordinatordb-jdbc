@@ -68,7 +68,7 @@ final class CoordinatorColumnType {
                 current = unwrap(current);
             } else if (hasWrapper(current, "SimpleAggregateFunction")) {
                 String inner = unwrap(current);
-                int comma = findTopLevelComma(inner);
+                int comma = findLastTopLevelComma(inner);
                 if (comma >= 0) {
                     current = inner.substring(comma + 1).trim();
                 } else {
@@ -203,11 +203,13 @@ final class CoordinatorColumnType {
             case "BITMAP":
             case "AGGREGATEFUNCTION":
             case "POINT":
+            case "MULTIPOINT":
             case "RING":
             case "POLYGON":
             case "MULTIPOLYGON":
             case "LINESTRING":
             case "MULTILINESTRING":
+            case "GEOMETRY":
                 return new CoordinatorColumnType(original, family, nullable, false,
                         Types.OTHER, String.class.getName(), 0, 0, 65535, false, null);
             default:
@@ -295,26 +297,57 @@ final class CoordinatorColumnType {
 
     private static int findTopLevelComma(String s) {
         int depth = 0;
-        boolean inQuote = false;
+        char quote = 0;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (inQuote) {
+            if (quote != 0) {
                 if (c == '\\' && i + 1 < s.length()) {
                     i++;
-                } else if (c == '\'') {
-                    inQuote = false;
+                } else if (c == quote) {
+                    quote = 0;
                 }
-            } else if (c == '\'') {
-                inQuote = true;
+            } else if (c == '\'' || c == '`' || c == '"') {
+                quote = c;
             } else if (c == '(') {
                 depth++;
             } else if (c == ')') {
-                depth--;
+                if (depth > 0) {
+                    depth--;
+                }
             } else if (c == ',' && depth == 0) {
                 return i;
             }
         }
         return -1;
+    }
+
+    private static int findLastTopLevelComma(String s) {
+        int depth = 0;
+        char quote = 0;
+        int last = -1;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (quote != 0) {
+                if (c == '\\' && i + 1 < s.length()) {
+                    i++;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (c == '\'' || c == '`' || c == '"') {
+                quote = c;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                if (depth > 0) {
+                    depth--;
+                }
+            } else if (c == ',' && depth == 0) {
+                last = i;
+            }
+        }
+        return last;
     }
 
     private static int[] parseDecimalArgs(String args) {

@@ -13,6 +13,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Immutable connection configuration parsed from a {@code jdbc:coordinatordb:} URL and JDBC {@link Properties}.
@@ -53,6 +55,8 @@ final class CoordinatorConfig {
     private final String password;
     private final boolean ssl;
     private final String sslCa;
+    private final String sslCert;
+    private final String sslKey;
     private final boolean sslVerify;
     private final int connectTimeoutMillis;
     private final int socketTimeoutMillis;
@@ -60,6 +64,7 @@ final class CoordinatorConfig {
     private final boolean readOnly;
     private final String pathPrefix;
     private final String clientName;
+    private final Map<String, String> headers;
 
     private CoordinatorConfig(
             String scheme,
@@ -71,13 +76,16 @@ final class CoordinatorConfig {
             String password,
             boolean ssl,
             String sslCa,
+            String sslCert,
+            String sslKey,
             boolean sslVerify,
             int connectTimeoutMillis,
             int socketTimeoutMillis,
             int sessionTimeoutSeconds,
             boolean readOnly,
             String pathPrefix,
-            String clientName
+            String clientName,
+            Map<String, String> headers
     ) {
         this.scheme = scheme;
         this.host = host;
@@ -88,6 +96,8 @@ final class CoordinatorConfig {
         this.password = password;
         this.ssl = ssl;
         this.sslCa = sslCa;
+        this.sslCert = sslCert;
+        this.sslKey = sslKey;
         this.sslVerify = sslVerify;
         this.connectTimeoutMillis = connectTimeoutMillis;
         this.socketTimeoutMillis = socketTimeoutMillis;
@@ -95,10 +105,17 @@ final class CoordinatorConfig {
         this.readOnly = readOnly;
         this.pathPrefix = pathPrefix;
         this.clientName = clientName;
+        this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
     }
 
     static boolean acceptsUrl(String url) {
-        return url != null && url.toLowerCase(Locale.ROOT).startsWith(URL_PREFIX);
+        if (url == null) {
+            return false;
+        }
+        String lower = url.toLowerCase(Locale.ROOT);
+        return lower.startsWith(URL_PREFIX)
+                || lower.startsWith("jdbc:coordinatordb+http://")
+                || lower.startsWith("jdbc:coordinatordb+https://");
     }
 
     static CoordinatorConfig parse(String url, Properties info) throws SQLException {
@@ -106,20 +123,34 @@ final class CoordinatorConfig {
             throw CoordinatorExceptions.invalidArgument("Unsupported JDBC URL: " + url);
         }
 
-        String remainder = url.substring(URL_PREFIX.length());
+        String lowerUrl = url.toLowerCase(Locale.ROOT);
         boolean explicitHttps = false;
         String normalizedUriText;
-        if (remainder.startsWith("//")) {
-            normalizedUriText = "http:" + remainder;
-        } else if (remainder.toLowerCase(Locale.ROOT).startsWith("http://")) {
-            normalizedUriText = "http://" + remainder.substring(7);
-        } else if (remainder.toLowerCase(Locale.ROOT).startsWith("https://")) {
-            normalizedUriText = "https://" + remainder.substring(8);
+        if (lowerUrl.startsWith("jdbc:coordinatordb+http://")) {
+            normalizedUriText = "http://" + url.substring("jdbc:coordinatordb+http://".length());
+        } else if (lowerUrl.startsWith("jdbc:coordinatordb+https://")) {
+            normalizedUriText = "https://" + url.substring("jdbc:coordinatordb+https://".length());
             explicitHttps = true;
         } else {
-            throw CoordinatorExceptions.invalidArgument(
-                    "Invalid CoordinatorDB JDBC URL (expected jdbc:coordinatordb://host[:port][/database]): " + url
-            );
+            String remainder = url.substring(URL_PREFIX.length());
+            String lowerRem = remainder.toLowerCase(Locale.ROOT);
+            if (remainder.startsWith("//")) {
+                normalizedUriText = "http:" + remainder;
+            } else if (lowerRem.startsWith("http://")) {
+                normalizedUriText = "http://" + remainder.substring(7);
+            } else if (lowerRem.startsWith("https://")) {
+                normalizedUriText = "https://" + remainder.substring(8);
+                explicitHttps = true;
+            } else if (lowerRem.startsWith("coordinatordb+http://")) {
+                normalizedUriText = "http://" + remainder.substring("coordinatordb+http://".length());
+            } else if (lowerRem.startsWith("coordinatordb+https://")) {
+                normalizedUriText = "https://" + remainder.substring("coordinatordb+https://".length());
+                explicitHttps = true;
+            } else {
+                throw CoordinatorExceptions.invalidArgument(
+                        "Invalid CoordinatorDB JDBC URL (expected jdbc:coordinatordb://host[:port][/database]): " + url
+                );
+            }
         }
 
         // Support multi-host cluster URLs: jdbc:coordinatordb://host1:24702,host2:24702/db
@@ -138,7 +169,8 @@ final class CoordinatorConfig {
             throw CoordinatorExceptions.invalidArgument("Missing host in JDBC URL: " + url);
         }
 
-        Map<String, String> params = new LinkedHashMap<>();
+        Map<String, String> paramsLower = new LinkedHashMap<>();
+        Map<String, String> customHeaders = new LinkedHashMap<>();
         String rawQuery = uri.getRawQuery();
         if (rawQuery != null && !rawQuery.isEmpty()) {
             for (String pair : rawQuery.split("&")) {
@@ -146,13 +178,9 @@ final class CoordinatorConfig {
                     continue;
                 }
                 int eq = pair.indexOf('=');
-                if (eq < 0) {
-                    params.put(decodeComponent(pair), "");
-                } else {
-                    String key = decodeComponent(pair.substring(0, eq));
-                    String val = decodeComponent(pair.substring(eq + 1));
-                    params.put(key, val);
-                }
+                String rawKey = eq < 0 ? decodeQueryValue(pair) : decodeQueryValue(pair.substring(0, eq));
+                String val = eq < 0 ? "" : decodeQueryValue(pair.substring(eq + 1));
+                addParamChecked(rawKey, val, paramsLower, customHeaders, true);
             }
         }
 
@@ -160,7 +188,7 @@ final class CoordinatorConfig {
             for (String name : info.stringPropertyNames()) {
                 String value = info.getProperty(name);
                 if (value != null) {
-                    params.put(name, value);
+                    addParamChecked(name, value, paramsLower, customHeaders, false);
                 }
             }
         }
@@ -177,25 +205,44 @@ final class CoordinatorConfig {
                 password = decodeComponent(rawUserInfo.substring(colon + 1));
             }
         }
-        String propUser = firstPresent(params, "user", "username");
+        String propUser = firstPresent(paramsLower, "user", "username");
         if (propUser != null && !propUser.isEmpty()) {
             user = propUser;
         }
-        String propPassword = firstPresent(params, "password");
+        String propPassword = firstPresent(paramsLower, "password");
         if (propPassword != null) {
             password = propPassword;
         }
 
-        String sslCa = firstPresent(params, "sslCa", "tls_ca", "ssl_ca");
+        String sslCa = firstPresent(paramsLower, "ssl_ca", "sslca", "tls_ca");
         if (sslCa != null && sslCa.isBlank()) {
             sslCa = null;
         }
+        String sslCert = firstPresent(paramsLower, "ssl_cert", "sslcert", "tls_cert");
+        if (sslCert != null && sslCert.isBlank()) {
+            sslCert = null;
+        }
+        String sslKey = firstPresent(paramsLower, "ssl_key", "sslkey", "tls_key");
+        if (sslKey != null && sslKey.isBlank()) {
+            sslKey = null;
+        }
+        if ((sslCert != null) != (sslKey != null)) {
+            throw CoordinatorExceptions.invalidArgument("Both ssl_cert and ssl_key must be set for mTLS");
+        }
+        boolean hasCertMaterial = sslCa != null || sslCert != null || sslKey != null;
 
         boolean ssl = explicitHttps;
-        String sslParam = firstPresent(params, "ssl", "tls");
+        String sslParam = firstPresent(paramsLower, "ssl", "tls");
         if (sslParam != null && !sslParam.isBlank()) {
-            ssl = parseBoolean(sslParam, "ssl");
-        } else if (sslCa != null) {
+            boolean parsedSsl = parseBoolean(sslParam, "ssl");
+            if (!parsedSsl && explicitHttps) {
+                throw CoordinatorExceptions.invalidArgument("Conflicting HTTPS scheme with ssl=false");
+            }
+            if (!parsedSsl && hasCertMaterial) {
+                throw CoordinatorExceptions.invalidArgument("Conflicting ssl=false with ssl_ca/ssl_cert/ssl_key");
+            }
+            ssl = parsedSsl;
+        } else if (hasCertMaterial) {
             ssl = true;
         }
         String scheme = ssl ? "https" : "http";
@@ -230,45 +277,45 @@ final class CoordinatorConfig {
                 database = decodeComponent(trimmedPath);
             }
         }
-        String propDb = firstPresent(params, "database", "db");
+        String propDb = firstPresent(paramsLower, "database", "db");
         if (propDb != null && !propDb.isBlank()) {
             database = propDb.trim();
         }
 
         boolean sslVerify = true;
-        String sslVerifyParam = firstPresent(params, "sslVerify", "ssl_verify");
+        String sslVerifyParam = firstPresent(paramsLower, "ssl_verify", "sslverify");
         if (sslVerifyParam != null && !sslVerifyParam.isBlank()) {
             sslVerify = parseBoolean(sslVerifyParam, "sslVerify");
         }
 
         int connectTimeout = DEFAULT_CONNECT_TIMEOUT_MS;
-        String ctParam = firstPresent(params, "connectTimeout", "connect_timeout");
+        String ctParam = firstPresent(paramsLower, "connect_timeout", "connecttimeout");
         if (ctParam != null && !ctParam.isBlank()) {
             connectTimeout = parseDurationMillis(ctParam, "connectTimeout");
         }
 
         int socketTimeout = DEFAULT_SOCKET_TIMEOUT_MS;
-        String stParam = firstPresent(params, "socketTimeout", "socket_timeout", "queryTimeout", "query_timeout");
+        String stParam = firstPresent(paramsLower, "query_timeout", "querytimeout", "socket_timeout", "sockettimeout");
         if (stParam != null && !stParam.isBlank()) {
             socketTimeout = parseDurationMillis(stParam, "socketTimeout");
         }
 
         int sessionTimeout = DEFAULT_SESSION_TIMEOUT_SECONDS;
-        String sessParam = firstPresent(params, "sessionTimeout", "session_timeout");
+        String sessParam = firstPresent(paramsLower, "session_timeout", "sessiontimeout");
         if (sessParam != null && !sessParam.isBlank()) {
             sessionTimeout = parseSessionTimeoutSeconds(sessParam, "sessionTimeout");
         }
 
         boolean readOnly = false;
-        String roParam = firstPresent(params, "readOnly", "read_only");
+        String roParam = firstPresent(paramsLower, "read_only", "readonly");
         if (roParam != null && !roParam.isBlank()) {
             readOnly = parseBoolean(roParam, "readOnly");
         }
 
-        String pathPrefix = firstPresent(params, "pathPrefix", "path_prefix");
+        String pathPrefix = firstPresent(paramsLower, "path_prefix", "pathprefix");
         pathPrefix = normalizePathPrefix(pathPrefix);
 
-        String clientName = firstPresent(params, "clientName", "client_name");
+        String clientName = firstPresent(paramsLower, "client_name", "clientname");
         if (clientName == null || clientName.isBlank()) {
             clientName = "coordinatordb-jdbc/" + CoordinatorVersion.VERSION;
         }
@@ -283,13 +330,16 @@ final class CoordinatorConfig {
                 password,
                 ssl,
                 sslCa,
+                sslCert,
+                sslKey,
                 sslVerify,
                 connectTimeout,
                 socketTimeout,
                 sessionTimeout,
                 readOnly,
                 pathPrefix,
-                clientName
+                clientName,
+                customHeaders
         );
     }
 
@@ -365,6 +415,18 @@ final class CoordinatorConfig {
 
     String getSslCa() {
         return sslCa;
+    }
+
+    String getSslCert() {
+        return sslCert;
+    }
+
+    String getSslKey() {
+        return sslKey;
+    }
+
+    Map<String, String> getHeaders() {
+        return headers;
     }
 
     boolean isSslVerify() {
@@ -609,36 +671,125 @@ final class CoordinatorConfig {
         throw CoordinatorExceptions.invalidArgument("Invalid boolean value for '" + name + "': " + value);
     }
 
+    private static final Pattern DURATION_TOKEN = Pattern.compile("(\\d+(?:\\.\\d+)?)(ms|s|m|h)", Pattern.CASE_INSENSITIVE);
+
+    private static void addParamChecked(
+            String rawKey,
+            String val,
+            Map<String, String> paramsLower,
+            Map<String, String> customHeaders,
+            boolean strictUrlParam
+    ) throws SQLException {
+        if (rawKey == null || rawKey.isBlank()) {
+            return;
+        }
+        String lower = rawKey.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("header.") && rawKey.length() > "header.".length()) {
+            customHeaders.put(rawKey.substring("header.".length()), val);
+            return;
+        }
+        switch (lower) {
+            case "user":
+            case "username":
+            case "password":
+            case "database":
+            case "db":
+            case "ssl":
+            case "tls":
+            case "ssl_ca":
+            case "sslca":
+            case "tls_ca":
+            case "ssl_cert":
+            case "sslcert":
+            case "tls_cert":
+            case "ssl_key":
+            case "sslkey":
+            case "tls_key":
+            case "ssl_verify":
+            case "sslverify":
+            case "connect_timeout":
+            case "connecttimeout":
+            case "query_timeout":
+            case "querytimeout":
+            case "socket_timeout":
+            case "sockettimeout":
+            case "session_timeout":
+            case "sessiontimeout":
+            case "read_only":
+            case "readonly":
+            case "path_prefix":
+            case "pathprefix":
+            case "client_name":
+            case "clientname":
+                paramsLower.put(lower, val);
+                return;
+            default:
+                if (strictUrlParam) {
+                    throw CoordinatorExceptions.invalidArgument("Unknown DSN parameter: " + rawKey);
+                }
+        }
+    }
+
     private static int parseDurationMillis(String value, String name) throws SQLException {
-        String trimmed = value.trim().toLowerCase(Locale.ROOT);
-        if (trimmed.endsWith("ms")) {
-            return parseNonNegativeInt(trimmed.substring(0, trimmed.length() - 2), name);
+        String trimmed = value.trim();
+        if (trimmed.matches("-?\\d+")) {
+            return parseNonNegativeInt(trimmed, name);
         }
-        if (trimmed.endsWith("s") && !trimmed.endsWith("ns") && !trimmed.endsWith("us")) {
-            int secs = parseNonNegativeInt(trimmed.substring(0, trimmed.length() - 1), name);
-            return Math.multiplyExact(secs, 1000);
+        long ms = parseHumanDurationMillis(trimmed, name);
+        if (ms < 0 || ms > Integer.MAX_VALUE) {
+            throw CoordinatorExceptions.invalidArgument("Duration out of range for '" + name + "': " + value);
         }
-        if (trimmed.endsWith("m")) {
-            int mins = parseNonNegativeInt(trimmed.substring(0, trimmed.length() - 1), name);
-            return Math.multiplyExact(mins, 60_000);
-        }
-        return parseNonNegativeInt(trimmed, name);
+        return (int) ms;
     }
 
     private static int parseSessionTimeoutSeconds(String value, String name) throws SQLException {
-        String trimmed = value.trim().toLowerCase(Locale.ROOT);
-        if (trimmed.endsWith("s") && !trimmed.endsWith("ms") && !trimmed.endsWith("ns") && !trimmed.endsWith("us")) {
-            return parsePositiveInt(trimmed.substring(0, trimmed.length() - 1), name);
+        String trimmed = value.trim();
+        if (trimmed.matches("-?\\d+")) {
+            return parsePositiveInt(trimmed, name);
         }
-        if (trimmed.endsWith("m")) {
-            int mins = parsePositiveInt(trimmed.substring(0, trimmed.length() - 1), name);
-            return Math.multiplyExact(mins, 60);
+        long ms = parseHumanDurationMillis(trimmed, name);
+        if (ms < 1000) {
+            throw CoordinatorExceptions.invalidArgument("Property '" + name + "' must be >= 1s: " + value);
         }
-        if (trimmed.endsWith("h")) {
-            int hours = parsePositiveInt(trimmed.substring(0, trimmed.length() - 1), name);
-            return Math.multiplyExact(hours, 3600);
+        return (int) (ms / 1000L);
+    }
+
+    private static long parseHumanDurationMillis(String input, String name) throws SQLException {
+        Matcher m = DURATION_TOKEN.matcher(input);
+        double total = 0.0;
+        int matched = 0;
+        while (m.find()) {
+            if (m.start() != matched) {
+                throw CoordinatorExceptions.invalidArgument("Invalid duration for '" + name + "': " + input);
+            }
+            matched = m.end();
+            double num = Double.parseDouble(m.group(1));
+            String unit = m.group(2).toLowerCase(Locale.ROOT);
+            switch (unit) {
+                case "ms":
+                    total += num;
+                    break;
+                case "s":
+                    total += num * 1000.0;
+                    break;
+                case "m":
+                    total += num * 60_000.0;
+                    break;
+                case "h":
+                    total += num * 3_600_000.0;
+                    break;
+                default:
+                    throw CoordinatorExceptions.invalidArgument("Invalid duration unit for '" + name + "': " + input);
+            }
         }
-        return parsePositiveInt(trimmed, name);
+        if (matched == 0 || matched != input.length()) {
+            throw CoordinatorExceptions.invalidArgument("Invalid duration for '" + name + "': " + input);
+        }
+        return Math.round(total);
+    }
+
+    private static String decodeQueryValue(String value) {
+        return URLDecoder.decode(value, StandardCharsets.UTF_8);
     }
 
     private static int parseNonNegativeInt(String value, String name) throws SQLException {

@@ -78,7 +78,7 @@ class SqlUtilsTest {
         assertEquals("'it\\'s\\\\a\\nb\\tc'", SqlUtils.formatLiteral("it's\\a\nb\tc"));
         assertEquals("to_date('2026-01-15')", SqlUtils.formatLiteral(Date.valueOf(LocalDate.of(2026, 1, 15))));
         assertEquals(
-                "CAST('2026-01-15 12:34:56' AS DateTime)",
+                "CAST('2026-01-15 12:34:56' AS DateTime('UTC'))",
                 SqlUtils.formatLiteral(Timestamp.valueOf(LocalDateTime.of(2026, 1, 15, 12, 34, 56)))
         );
         UUID uuid = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");

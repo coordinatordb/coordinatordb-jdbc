@@ -2,122 +2,432 @@ package com.coordinatordb.jdbc;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Date;
 import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Verifies {@code coordinatordb-jdbc} compliance with the shared CoordinatorDB Client Contract
- * (canonical DSN rules, SQL lexing, TSV escaping, and error parsing shared across all SDKs).
+ * Verifies {@code coordinatordb-jdbc} compliance against the shared machine-readable
+ * CoordinatorDB Client Contract JSON vectors ({@code spec/conformance.json},
+ * {@code spec/error_codes.json}, {@code spec/formats.json}).
  */
 class CoordinatorContractConformanceTest {
 
     @Test
-    void canonicalDsnRulesAndDurationParsing() throws Exception {
-        CoordinatorConfig full = CoordinatorConfig.parse(
-                "jdbc:coordinatordb://analyst:s%40cret@db.example.com:24702/analytics"
-                        + "?read_only=on&connect_timeout=5s&query_timeout=30s&session_timeout=2m"
-                        + "&path_prefix=/cdb&client_name=orders-svc",
-                null
-        );
-        assertEquals("http", full.getScheme());
-        assertEquals("db.example.com", full.getHost());
-        assertEquals(24702, full.getPort());
-        assertEquals("analytics", full.getDatabase());
-        assertEquals("analyst", full.getUser());
-        assertEquals("s@cret", full.getPassword());
-        assertFalse(full.isSsl());
-        assertTrue(full.isSslVerify());
-        assertEquals(5_000, full.getConnectTimeoutMillis());
-        assertEquals(30_000, full.getSocketTimeoutMillis());
-        assertEquals(120, full.getSessionTimeoutSeconds());
-        assertTrue(full.isReadOnly());
-        assertEquals("/cdb", full.getPathPrefix());
-        assertEquals("orders-svc", full.getClientName());
+    @SuppressWarnings("unchecked")
+    void passesAllSharedConformanceJsonVectors() throws Exception {
+        Map<String, Object> spec = (Map<String, Object>) parseJson(loadSpec("conformance.json"));
 
-        // ssl=false with ssl_verify=false must stay plain HTTP on port 24702.
-        CoordinatorConfig plainNoVerify = CoordinatorConfig.parse(
-                "jdbc:coordinatordb://127.0.0.1:24702/default?ssl=off&ssl_verify=off",
-                null
-        );
-        assertEquals("http", plainNoVerify.getScheme());
-        assertFalse(plainNoVerify.isSsl());
-        assertFalse(plainNoVerify.isSslVerify());
-        assertEquals(24702, plainNoVerify.getPort());
+        // 1. Valid DSNs
+        for (Object item : (List<Object>) spec.get("dsn_valid")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String name = (String) tc.get("name");
+            String dsn = (String) tc.get("dsn");
+            Map<String, Object> exp = (Map<String, Object>) tc.get("expected");
 
-        // sslCa implies ssl=true and default port 443 when ssl is not specified.
-        CoordinatorConfig withCa = CoordinatorConfig.parse(
-                "jdbc:coordinatordb://db.example.com/prod?ssl_ca=/tmp/ca.pem",
-                null
-        );
-        assertEquals("https", withCa.getScheme());
-        assertTrue(withCa.isSsl());
-        assertEquals(443, withCa.getPort());
+            CoordinatorConfig cfg = CoordinatorConfig.parse(toJdbcUrl(dsn), null);
+            assertEquals(exp.get("scheme"), cfg.getScheme(), name + ": scheme");
+            assertEquals(exp.get("host"), stripBrackets(cfg.getHost()), name + ": host");
+            assertEquals(((Number) exp.get("port")).intValue(), cfg.getPort(), name + ": port");
+            if (exp.containsKey("endpoints")) {
+                List<String> expectedEps = (List<String>) exp.get("endpoints");
+                assertEquals(expectedEps.size(), cfg.getEndpoints().size(), name + ": endpoint count");
+                for (int i = 0; i < expectedEps.size(); i++) {
+                    CoordinatorConfig.Endpoint ep = cfg.getEndpoints().get(i);
+                    assertEquals(expectedEps.get(i), ep.host + ":" + ep.port, name + ": endpoint " + i);
+                }
+            }
+            assertEquals(exp.get("database"), cfg.getDatabase(), name + ": database");
+            assertEquals(exp.get("user"), cfg.getUser(), name + ": user");
+            assertEquals(exp.get("password"), cfg.getPassword(), name + ": password");
+            assertEquals(exp.get("ssl"), cfg.isSsl(), name + ": ssl");
+            assertEquals(exp.get("ssl_verify"), cfg.isSslVerify(), name + ": ssl_verify");
+            assertEquals(((Number) exp.get("connect_timeout_ms")).intValue(), cfg.getConnectTimeoutMillis(), name + ": connect_timeout");
+            assertEquals(((Number) exp.get("query_timeout_ms")).intValue(), cfg.getSocketTimeoutMillis(), name + ": query_timeout");
+            assertEquals(((Number) exp.get("session_timeout_sec")).intValue(), cfg.getSessionTimeoutSeconds(), name + ": session_timeout");
+            assertEquals(exp.get("read_only"), cfg.isReadOnly(), name + ": read_only");
+            assertEquals(exp.get("path_prefix"), cfg.getPathPrefix(), name + ": path_prefix");
+            if (exp.containsKey("client_name")) {
+                assertEquals(exp.get("client_name"), cfg.getClientName(), name + ": client_name");
+            }
+        }
 
-        // Invalid session_timeout=0 rejected.
-        assertThrows(SQLException.class, () -> CoordinatorConfig.parse(
-                "jdbc:coordinatordb://127.0.0.1:24702/default?session_timeout=0", null
-        ));
-        // Multi-segment database path rejected.
-        assertThrows(SQLException.class, () -> CoordinatorConfig.parse(
-                "jdbc:coordinatordb://127.0.0.1:24702/a/b", null
-        ));
+        // 2. Invalid DSNs
+        for (Object badObj : (List<Object>) spec.get("dsn_invalid")) {
+            String bad = (String) badObj;
+            assertThrows(SQLException.class, () -> CoordinatorConfig.parse(toJdbcUrl(bad), null),
+                    "expected invalid DSN to fail: " + bad);
+        }
 
-        // Multi-host cluster failover URL matches shared contract.
-        CoordinatorConfig cluster = CoordinatorConfig.parse(
-                "jdbc:coordinatordb://analyst:secret@node1:24702,node2:24703,[::1]:24704/analytics?session_timeout=90",
-                null
+        // 3. Server error parsing
+        for (Object item : (List<Object>) spec.get("server_errors")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            int status = ((Number) tc.get("http_status")).intValue();
+            String body = (String) tc.get("body");
+            int expCode = ((Number) tc.get("expected_code")).intValue();
+            SQLException ex = CoordinatorExceptions.fromHttpError(status, body);
+            assertEquals(expCode, ex.getErrorCode(), "error code for: " + body);
+        }
+
+        // 4. ColumnType parsing
+        for (Object item : (List<Object>) spec.get("column_types")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String raw = (String) tc.get("raw");
+            CoordinatorColumnType ct = CoordinatorColumnType.parse(raw);
+            assertEquals(tc.get("base_type"), ct.getBaseTypeName(), raw + ": base_type");
+            assertEquals(tc.get("nullable"), ct.isNullable(), raw + ": nullable");
+            assertEquals(((Number) tc.get("precision")).intValue(), ct.getPrecision(), raw + ": precision");
+            assertEquals(((Number) tc.get("scale")).intValue(), ct.getScale(), raw + ": scale");
+            assertEquals(tc.get("string_tsv"), ct.isStringTsvValue(), raw + ": string_tsv");
+            if (tc.containsKey("timezone")) {
+                assertNotNull(ct.getTimezone(), raw + ": timezone");
+                assertEquals(tc.get("timezone"), ct.getTimezone().getId(), raw + ": timezone");
+            }
+        }
+
+        // 5. TSV unescaping
+        for (Object item : (List<Object>) spec.get("tsv_unescape")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String raw = (String) tc.get("raw");
+            boolean unescapeQuote = (Boolean) tc.get("unescape_single_quote");
+            String expected = (String) tc.get("expected");
+            assertEquals(expected, TsvParser.unescape(raw, unescapeQuote), "tsv_unescape: " + raw);
+        }
+
+        // 6. SQL result / read-only query classification
+        for (Object item : (List<Object>) spec.get("sql_result_queries")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String sql = (String) tc.get("sql");
+            assertEquals(tc.get("is_result"), SqlUtils.isResultQuery(sql), "isResultQuery: " + sql);
+            assertEquals(tc.get("is_read_only"), SqlUtils.isReadOnlyQuery(sql), "isReadOnlyQuery: " + sql);
+        }
+
+        // 7. SQL positional placeholders
+        for (Object item : (List<Object>) spec.get("sql_placeholders")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String sql = (String) tc.get("sql");
+            int expCount = ((Number) tc.get("expected_count")).intValue();
+            assertEquals(expCount, SqlUtils.splitPlaceholders(sql).size() - 1, "placeholders: " + sql);
+        }
+
+        // 8. USE <database> parsing
+        for (Object item : (List<Object>) spec.get("sql_use_database")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String sql = (String) tc.get("sql");
+            String exp = (String) tc.get("expected");
+            String got = SqlUtils.parseUseDatabase(sql);
+            assertEquals(exp, got == null ? "" : got, "parseUseDatabase: " + sql);
+        }
+
+        // 9. prepareForTsvWithTypes / hasTrailingFormatClause
+        for (Object item : (List<Object>) spec.get("sql_prepare_format")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String sql = (String) tc.get("sql");
+            String exp = (String) tc.get("expected");
+            assertEquals(exp, SqlUtils.prepareForTsvWithTypes(sql), "prepareForTsvWithTypes: " + sql);
+        }
+
+        // 10. quoteIdentifier (including backslash + quote SQL-injection breakout vector)
+        for (Object item : (List<Object>) spec.get("quote_identifier")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String raw = (String) tc.get("raw");
+            String exp = (String) tc.get("expected");
+            assertEquals(exp, SqlUtils.quoteIdentifier(raw), "quoteIdentifier: " + raw);
+        }
+
+        // 11. SQL literal encoding (BigInteger > u64::MAX, BigDecimal > 15 digits, NaN/Inf, hex_decode, Array, Map)
+        for (Object item : (List<Object>) spec.get("sql_literal_encoding")) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String kind = (String) tc.get("kind");
+            Object val = decodeConformanceValue(kind, tc.get("value"));
+            String exp = (String) tc.get("expected");
+            assertEquals(exp, SqlUtils.formatLiteral(val), "formatLiteral: " + kind);
+        }
+
+        // 12. Lossless non-UTF-8 binary TSV streaming + empty isBeforeFirst + 503 transient exception
+        byte[] rawTsv = new byte[]{
+                'b', '\n',
+                'S', 't', 'r', 'i', 'n', 'g', '\n',
+                (byte) 0xFF, '\\', '0', (byte) 0xFE, '\n'
+        };
+        CoordinatorHttpClient.HttpQueryResponse fakeResp = new CoordinatorHttpClient.HttpQueryResponse(
+                200, "text/tab-separated-values; charset=UTF-8; header=present", true, null,
+                new ByteArrayInputStream(rawTsv)
         );
-        assertEquals("analytics", cluster.getDatabase());
-        assertEquals(90, cluster.getSessionTimeoutSeconds());
-        assertEquals(3, cluster.getEndpoints().size());
-        assertEquals("node1", cluster.getEndpoints().get(0).host);
-        assertEquals(24702, cluster.getEndpoints().get(0).port);
-        assertEquals("node2", cluster.getEndpoints().get(1).host);
-        assertEquals(24703, cluster.getEndpoints().get(1).port);
-        assertEquals("[::1]", cluster.getEndpoints().get(2).host);
-        assertEquals(24704, cluster.getEndpoints().get(2).port);
+        try (CoordinatorResultSet rs = CoordinatorResultSet.fromTsvStream(null, fakeResp, 0)) {
+            assertNotNull(rs);
+            assertTrue(rs.isBeforeFirst());
+            assertTrue(rs.next());
+            assertArrayEquals(new byte[]{(byte) 0xFF, 0x00, (byte) 0xFE}, rs.getBytes(1));
+            assertFalse(rs.next());
+        }
+        try (CoordinatorResultSet empty = CoordinatorResultSet.inMemory(null, new String[]{"x"}, new String[]{"Int32"}, List.of())) {
+            assertFalse(empty.isBeforeFirst());
+        }
+        assertInstanceOf(
+                SQLTransientConnectionException.class,
+                CoordinatorExceptions.fromHttpError(503, "CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy")
+        );
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object decodeConformanceValue(String kind, Object raw) {
+        switch (kind) {
+            case "null":
+                return null;
+            case "bool":
+                return raw;
+            case "int64":
+                return Long.parseLong(String.valueOf(raw));
+            case "uint64":
+            case "int128":
+            case "uint128":
+            case "uint256":
+                return new BigInteger(String.valueOf(raw));
+            case "float64_nan":
+                return Double.NaN;
+            case "float64_pos_inf":
+                return Double.POSITIVE_INFINITY;
+            case "float64_neg_inf":
+                return Double.NEGATIVE_INFINITY;
+            case "decimal":
+                return new BigDecimal(String.valueOf(raw));
+            case "string":
+                return String.valueOf(raw);
+            case "bytes_hex": {
+                String hex = String.valueOf(raw);
+                byte[] out = new byte[hex.length() / 2];
+                for (int i = 0; i < out.length; i++) {
+                    out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+                }
+                return out;
+            }
+            case "date":
+                return Date.valueOf(LocalDate.parse(String.valueOf(raw)));
+            case "datetime_utc":
+                return Instant.parse(String.valueOf(raw));
+            case "uuid":
+                return UUID.fromString(String.valueOf(raw));
+            case "array_int64": {
+                List<Object> list = (List<Object>) raw;
+                List<Long> out = new ArrayList<>(list.size());
+                for (Object o : list) {
+                    out.add(((Number) o).longValue());
+                }
+                return out;
+            }
+            case "map_string_int64": {
+                Map<String, Object> m = (Map<String, Object>) raw;
+                Map<String, Long> out = new LinkedHashMap<>();
+                for (Map.Entry<String, Object> e : m.entrySet()) {
+                    out.put(e.getKey(), ((Number) e.getValue()).longValue());
+                }
+                return out;
+            }
+            default:
+                throw new IllegalArgumentException("Unknown conformance kind: " + kind);
+        }
     }
 
     @Test
-    void sqlLexerMatchesSharedContract() {
-        // Nested block comments, # line comments, and dollar-quoted strings
-        assertTrue(SqlUtils.isResultQuery("  /* outer /* nested */ */ -- line\n (SELECT 1) UNION ALL (SELECT 2)"));
-        assertTrue(SqlUtils.isResultQuery("# hash comment\nWITH x AS (SELECT 1) SELECT * FROM x"));
-        assertFalse(SqlUtils.isResultQuery("WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x"));
-        assertTrue(SqlUtils.isResultQuery("INSERT INTO t VALUES (1) RETURNING id"));
-        assertFalse(SqlUtils.isReadOnlyQuery("INSERT INTO t VALUES (1) RETURNING id"));
-        assertTrue(SqlUtils.isResultQuery("UPDATE t SET x = 2 WHERE id = 1 RETURNING *"));
-        assertFalse(SqlUtils.isReadOnlyQuery("UPDATE t SET x = 2 WHERE id = 1 RETURNING *"));
-        assertTrue(SqlUtils.isResultQuery("DELETE FROM t WHERE id = 1 RETURNING id"));
-        assertTrue(SqlUtils.isResultQuery("EXECUTE my_stmt(1)"));
-        assertTrue(SqlUtils.isResultQuery("CALL my_proc(1)"));
+    @SuppressWarnings("unchecked")
+    void parsesAll145ServerErrorCodesAnd22FormatsFromSpec() throws Exception {
+        Map<String, Object> errSpec = (Map<String, Object>) parseJson(loadSpec("error_codes.json"));
+        List<Object> codes = (List<Object>) errSpec.get("codes");
+        assertEquals(145, codes.size());
+        for (Object item : codes) {
+            Map<String, Object> entry = (Map<String, Object>) item;
+            int code = ((Number) entry.get("code")).intValue();
+            String name = (String) entry.get("name");
+            String body = "CoordinatorDB::Exception [code=" + code + " name=" + name + "]: synthetic error";
+            SQLException ex = CoordinatorExceptions.fromHttpError(400, body);
+            assertEquals(code, ex.getErrorCode(), "parsed error code for " + name);
+            assertTrue(ex.getMessage().contains(name), "message contains " + name);
+        }
 
-        // Placeholders inside dollar-quoted strings, nested block comments, and # comments are ignored
-        List<String> parts1 = SqlUtils.splitPlaceholders(
-                "SELECT '?' AS q, /* ? /* ? */ */ id FROM t WHERE name = ? AND tag = $tag$has ? inside$tag$ AND score > ? -- ?\n# ?\n"
-        );
-        assertEquals(3, parts1.size()); // 2 placeholders
-
-        List<String> parts2 = SqlUtils.splitPlaceholders("SELECT $$not a ? placeholder$$, ? + ?");
-        assertEquals(3, parts2.size()); // 2 placeholders
+        Map<String, Object> fmtSpec = (Map<String, Object>) parseJson(loadSpec("formats.json"));
+        List<Object> formats = (List<Object>) fmtSpec.get("formats");
+        assertEquals(22, formats.size());
     }
 
     @Test
-    void tsvAndErrorParsingMatchesSharedContract() {
-        assertEquals("a\tb\nc'd\\N\0e", TsvParser.unescape("a\\tb\\nc\\'d\\\\N\\0e", true));
-        assertEquals("['it\\'s','ok']", TsvParser.unescape("['it\\'s','ok']", false));
-        assertEquals("\\N", TsvParser.unescape("\\\\N", true));
+    void specResourcesStayInSyncWithCanonicalSpecWhenPresent() throws Exception {
+        Path upstream = Path.of("..", "coordinatordb-go", "spec");
+        if (!Files.isDirectory(upstream)) {
+            return;
+        }
+        for (String name : List.of("conformance.json", "error_codes.json", "formats.json")) {
+            String local = loadSpec(name);
+            String canonical = Files.readString(upstream.resolve(name), StandardCharsets.UTF_8);
+            assertEquals(canonical, local, "src/test/resources/spec/" + name + " drifted from ../coordinatordb-go/spec/" + name);
+        }
+    }
 
-        SQLException ex = CoordinatorExceptions.fromHttpError(
-                409,
-                "CoordinatorDB::Exception [code=1110 name=TRANSACTION_CONFLICT]: Write conflict on key 42"
-        );
-        assertEquals(1110, ex.getErrorCode());
-        assertEquals("40001", ex.getSQLState());
+    private static String toJdbcUrl(String dsn) {
+        if (dsn.startsWith("coordinatordb://") || dsn.startsWith("coordinatordb+http://") || dsn.startsWith("coordinatordb+https://")) {
+            return "jdbc:" + dsn;
+        }
+        if (dsn.startsWith("http://") || dsn.startsWith("https://")) {
+            return "jdbc:coordinatordb:" + dsn;
+        }
+        return "jdbc:" + dsn;
+    }
+
+    private static String stripBrackets(String host) {
+        if (host.startsWith("[") && host.endsWith("]")) {
+            return host.substring(1, host.length() - 1);
+        }
+        return host;
+    }
+
+    private static String loadSpec(String filename) throws Exception {
+        try (InputStream in = CoordinatorContractConformanceTest.class.getResourceAsStream("/spec/" + filename)) {
+            assertNotNull(in, "Missing test resource /spec/" + filename);
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    // Minimal zero-dependency RFC 8259 JSON parser for test-only conformance vectors.
+    private static Object parseJson(String src) {
+        return new MiniJsonParser(src).parseValue();
+    }
+
+    private static final class MiniJsonParser {
+        private final String s;
+        private int pos;
+
+        MiniJsonParser(String s) {
+            this.s = s;
+        }
+
+        Object parseValue() {
+            skipWs();
+            char c = s.charAt(pos);
+            if (c == '{') return parseObject();
+            if (c == '[') return parseArray();
+            if (c == '"') return parseString();
+            if (c == 't') { pos += 4; return Boolean.TRUE; }
+            if (c == 'f') { pos += 5; return Boolean.FALSE; }
+            if (c == 'n') { pos += 4; return null; }
+            return parseNumber();
+        }
+
+        private Map<String, Object> parseObject() {
+            pos++; // '{'
+            Map<String, Object> map = new LinkedHashMap<>();
+            skipWs();
+            if (s.charAt(pos) == '}') {
+                pos++;
+                return map;
+            }
+            while (true) {
+                skipWs();
+                String key = parseString();
+                skipWs();
+                if (s.charAt(pos++) != ':') throw new IllegalArgumentException("Expected ':' at " + pos);
+                Object val = parseValue();
+                map.put(key, val);
+                skipWs();
+                char next = s.charAt(pos++);
+                if (next == '}') break;
+                if (next != ',') throw new IllegalArgumentException("Expected ',' or '}' at " + pos);
+            }
+            return map;
+        }
+
+        private List<Object> parseArray() {
+            pos++; // '['
+            List<Object> list = new ArrayList<>();
+            skipWs();
+            if (s.charAt(pos) == ']') {
+                pos++;
+                return list;
+            }
+            while (true) {
+                list.add(parseValue());
+                skipWs();
+                char next = s.charAt(pos++);
+                if (next == ']') break;
+                if (next != ',') throw new IllegalArgumentException("Expected ',' or ']' at " + pos);
+            }
+            return list;
+        }
+
+        private String parseString() {
+            pos++; // '"'
+            StringBuilder sb = new StringBuilder();
+            while (pos < s.length()) {
+                char c = s.charAt(pos++);
+                if (c == '"') return sb.toString();
+                if (c == '\\') {
+                    char esc = s.charAt(pos++);
+                    switch (esc) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
+                            pos += 4;
+                            break;
+                        default:
+                            throw new IllegalArgumentException("Invalid JSON escape \\" + esc);
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("Unterminated JSON string");
+        }
+
+        private Number parseNumber() {
+            int start = pos;
+            if (s.charAt(pos) == '-') pos++;
+            while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            boolean isFloat = false;
+            if (pos < s.length() && s.charAt(pos) == '.') {
+                isFloat = true;
+                pos++;
+                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            }
+            if (pos < s.length() && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
+                isFloat = true;
+                pos++;
+                if (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) pos++;
+                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            }
+            String num = s.substring(start, pos);
+            return isFloat ? Double.valueOf(num) : Long.valueOf(num);
+        }
+
+        private void skipWs() {
+            while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) pos++;
+        }
     }
 }

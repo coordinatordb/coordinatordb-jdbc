@@ -22,6 +22,9 @@ import java.sql.SQLException;
 import java.sql.SQLXML;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
@@ -39,8 +42,8 @@ final class CoordinatorPreparedStatement extends CoordinatorStatement implements
 
     private static final int BATCH_COALESCE_CHUNK_SIZE = 5_000;
 
-    private static final Pattern INSERT_VALUES_PATTERN = Pattern.compile(
-            "(?is)^(\\s*INSERT\\s+INTO\\s+.+?\\bVALUES\\s*)(\\([^()]*\\))\\s*;?\\s*$"
+    private static final Pattern INSERT_VALUES_PREFIX = Pattern.compile(
+            "(?is)^(\\s*INSERT\\s+INTO\\s+.+?\\bVALUES\\s*)(\\(.+\\))\\s*;?\\s*$"
     );
 
     private final String originalSql;
@@ -65,8 +68,8 @@ final class CoordinatorPreparedStatement extends CoordinatorStatement implements
         this.parameters = new Object[parameterCount];
         this.bound = new boolean[parameterCount];
 
-        Matcher m = INSERT_VALUES_PATTERN.matcher(sql);
-        if (m.matches() && parameterCount > 0) {
+        Matcher m = INSERT_VALUES_PREFIX.matcher(sql);
+        if (m.matches() && parameterCount > 0 && isSingleBalancedTuple(m.group(2))) {
             String prefix = m.group(1);
             String tuple = m.group(2);
             List<String> prefixParts = SqlUtils.splitPlaceholders(prefix);
@@ -82,6 +85,70 @@ final class CoordinatorPreparedStatement extends CoordinatorStatement implements
             this.insertPrefix = null;
             this.insertTupleSegments = null;
         }
+    }
+
+    /** Returns true when tuple is a single balanced "(...)" expression (supporting nested parens like to_uuid(?)). */
+    private static boolean isSingleBalancedTuple(String tuple) {
+        if (tuple == null || tuple.length() < 2 || tuple.charAt(0) != '(' || tuple.charAt(tuple.length() - 1) != ')') {
+            return false;
+        }
+        int depth = 0;
+        char quote = 0;
+        for (int i = 0; i < tuple.length(); i++) {
+            char c = tuple.charAt(i);
+            if (quote != 0) {
+                if (c == '\\' && i + 1 < tuple.length()) {
+                    i++;
+                } else if (c == quote) {
+                    if (i + 1 < tuple.length() && tuple.charAt(i + 1) == quote) {
+                        i++;
+                    } else {
+                        quote = 0;
+                    }
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"' || c == '`') {
+                quote = c;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+                if (depth == 0 && i < tuple.length() - 1) {
+                    return false;
+                }
+                if (depth < 0) {
+                    return false;
+                }
+            }
+        }
+        return depth == 0 && quote == 0;
+    }
+
+    // Per JDBC 4.x specification, Statement methods taking a SQL string must throw SQLException on PreparedStatement.
+    @Override
+    public ResultSet executeQuery(String sql) throws SQLException {
+        throw new SQLException("executeQuery(String) cannot be called on a PreparedStatement", "0A000");
+    }
+
+    @Override
+    public int executeUpdate(String sql) throws SQLException {
+        throw new SQLException("executeUpdate(String) cannot be called on a PreparedStatement", "0A000");
+    }
+
+    @Override
+    public long executeLargeUpdate(String sql) throws SQLException {
+        throw new SQLException("executeLargeUpdate(String) cannot be called on a PreparedStatement", "0A000");
+    }
+
+    @Override
+    public boolean execute(String sql) throws SQLException {
+        throw new SQLException("execute(String) cannot be called on a PreparedStatement", "0A000");
+    }
+
+    @Override
+    public void addBatch(String sql) throws SQLException {
+        throw new SQLException("addBatch(String) cannot be called on a PreparedStatement", "0A000");
     }
 
     String buildBoundSql(Object[] values, boolean[] boundFlags) throws SQLException {
@@ -300,7 +367,12 @@ final class CoordinatorPreparedStatement extends CoordinatorStatement implements
 
     @Override
     public void setDate(int parameterIndex, Date x, Calendar cal) throws SQLException {
-        setParam(parameterIndex, x);
+        if (x == null || cal == null) {
+            setParam(parameterIndex, x);
+            return;
+        }
+        ZoneId zone = cal.getTimeZone().toZoneId();
+        setParam(parameterIndex, Instant.ofEpochMilli(x.getTime()).atZone(zone).toLocalDate());
     }
 
     @Override
@@ -310,7 +382,12 @@ final class CoordinatorPreparedStatement extends CoordinatorStatement implements
 
     @Override
     public void setTime(int parameterIndex, Time x, Calendar cal) throws SQLException {
-        setParam(parameterIndex, x);
+        if (x == null || cal == null) {
+            setParam(parameterIndex, x);
+            return;
+        }
+        ZoneId zone = cal.getTimeZone().toZoneId();
+        setParam(parameterIndex, Instant.ofEpochMilli(x.getTime()).atZone(zone).toLocalTime());
     }
 
     @Override
@@ -320,7 +397,13 @@ final class CoordinatorPreparedStatement extends CoordinatorStatement implements
 
     @Override
     public void setTimestamp(int parameterIndex, Timestamp x, Calendar cal) throws SQLException {
-        setParam(parameterIndex, x);
+        if (x == null || cal == null) {
+            setParam(parameterIndex, x);
+            return;
+        }
+        ZoneId zone = cal.getTimeZone().toZoneId();
+        ZonedDateTime zdt = x.toInstant().atZone(zone);
+        setParam(parameterIndex, zdt.toLocalDateTime());
     }
 
     @Override

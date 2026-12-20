@@ -3,24 +3,32 @@ package com.coordinatordb.jdbc;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
 import java.security.KeyStore;
+import java.security.PrivateKey;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
@@ -28,7 +36,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
@@ -39,15 +51,25 @@ import javax.net.ssl.X509TrustManager;
 final class CoordinatorHttpClient {
 
     private static final String HEADER_IN_TRANSACTION = "X-CoordinatorDB-In-Transaction";
-    private static final int ERR_NO_METASTORE_QUORUM = 5009;
-    private static final int ERR_NOT_METASTORE_LEADER = 5010;
-    private static final int ERR_SHARD_FAILOVER = 5011;
+    private static final int ERR_NO_METASTORE_QUORUM = CoordinatorExceptions.CODE_NO_METASTORE_QUORUM;
+    private static final int ERR_NOT_METASTORE_LEADER = CoordinatorExceptions.CODE_NOT_METASTORE_LEADER;
+    private static final int ERR_SHARD_FAILOVER = CoordinatorExceptions.CODE_SHARD_FAILOVER_IN_PROGRESS;
+
+    private static final class SessionPinEntry {
+        final int endpointIndex;
+        volatile long expiresAtMillis;
+
+        SessionPinEntry(int endpointIndex, long expiresAtMillis) {
+            this.endpointIndex = endpointIndex;
+            this.expiresAtMillis = expiresAtMillis;
+        }
+    }
 
     private final CoordinatorConfig config;
     private final HttpClient httpClient;
     private final String authorizationHeader;
     private final AtomicInteger activeEndpointIndex = new AtomicInteger(0);
-    private final ConcurrentHashMap<String, Integer> sessionPins = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, SessionPinEntry> sessionPins = new ConcurrentHashMap<>();
 
     CoordinatorHttpClient(CoordinatorConfig config) throws SQLException {
         this.config = config;
@@ -87,32 +109,17 @@ final class CoordinatorHttpClient {
         return false;
     }
 
-    /**
-     * Executes a SQL statement over CoordinatorDB's HTTP SQL endpoint and returns a streaming response.
-     *
-     * @param activeFutureHolder optional single-element array populated with the in-flight future so
-     *                           {@link java.sql.Statement#cancel()} can abort it cleanly.
-     */
     HttpQueryResponse execute(
             String database,
             String sql,
             Map<String, String> queryParams,
             boolean useGetReadOnly,
             int timeoutMillis,
-            CompletableFuture<?>[] activeFutureHolder
+            AtomicReference<CompletableFuture<?>> activeFutureRef
     ) throws SQLException {
-        return execute(database, sql, queryParams, null, useGetReadOnly, timeoutMillis, activeFutureHolder, null);
+        return execute(database, sql, queryParams, null, useGetReadOnly, timeoutMillis, activeFutureRef, null);
     }
 
-    /**
-     * Executes a SQL statement over CoordinatorDB's HTTP SQL endpoint, optionally bound to a
-     * stateful HTTP session.
-     *
-     * @param session            optional stateful HTTP session parameters ({@code null} for stateless mode).
-     * @param inTransactionSink  optional 1-element array populated with the server's
-     *                           {@code X-CoordinatorDB-In-Transaction} header value even when the
-     *                           statement returns an HTTP error status.
-     */
     HttpQueryResponse execute(
             String database,
             String sql,
@@ -120,31 +127,33 @@ final class CoordinatorHttpClient {
             SessionOptions session,
             boolean useGetReadOnly,
             int timeoutMillis,
-            CompletableFuture<?>[] activeFutureHolder,
+            AtomicReference<CompletableFuture<?>> activeFutureRef,
             Boolean[] inTransactionSink
     ) throws SQLException {
         String sessionId = session != null ? session.sessionId : null;
         int count = config.getEndpoints().size();
 
         if (sessionId != null && !sessionId.isEmpty()) {
-            Integer pinned = sessionPins.get(sessionId);
+            Integer pinned = getPinnedEndpoint(sessionId);
             if (pinned != null) {
-                return executeOnEndpoint(pinned, database, sql, queryParams, session, useGetReadOnly, timeoutMillis, activeFutureHolder, inTransactionSink);
+                HttpQueryResponse resp = executeOnEndpoint(pinned, database, sql, queryParams, session, useGetReadOnly, timeoutMillis, activeFutureRef, inTransactionSink);
+                touchPinnedEndpoint(sessionId, session.timeoutSeconds);
+                return resp;
             }
             int start = Math.floorMod(activeEndpointIndex.get(), count);
             SQLException lastErr = null;
             for (int offset = 0; offset < count; offset++) {
                 int idx = (start + offset) % count;
                 try {
-                    HttpQueryResponse resp = executeOnEndpoint(idx, database, sql, queryParams, session, useGetReadOnly, timeoutMillis, activeFutureHolder, inTransactionSink);
-                    sessionPins.put(sessionId, idx);
+                    HttpQueryResponse resp = executeOnEndpoint(idx, database, sql, queryParams, session, useGetReadOnly, timeoutMillis, activeFutureRef, inTransactionSink);
+                    pinEndpoint(sessionId, idx, session.timeoutSeconds);
                     if (idx != start) {
                         activeEndpointIndex.set(idx);
                     }
                     return resp;
                 } catch (SQLException e) {
                     if (inTransactionSink != null && inTransactionSink.length > 0 && inTransactionSink[0] != null) {
-                        sessionPins.put(sessionId, idx);
+                        pinEndpoint(sessionId, idx, session.timeoutSeconds);
                         throw e;
                     }
                     lastErr = e;
@@ -161,7 +170,7 @@ final class CoordinatorHttpClient {
         for (int offset = 0; offset < count; offset++) {
             int idx = (start + offset) % count;
             try {
-                HttpQueryResponse resp = executeOnEndpoint(idx, database, sql, queryParams, null, useGetReadOnly, timeoutMillis, activeFutureHolder, inTransactionSink);
+                HttpQueryResponse resp = executeOnEndpoint(idx, database, sql, queryParams, null, useGetReadOnly, timeoutMillis, activeFutureRef, inTransactionSink);
                 if (idx != start) {
                     activeEndpointIndex.set(idx);
                 }
@@ -184,7 +193,7 @@ final class CoordinatorHttpClient {
             SessionOptions session,
             boolean useGetReadOnly,
             int timeoutMillis,
-            CompletableFuture<?>[] activeFutureHolder,
+            AtomicReference<CompletableFuture<?>> activeFutureRef,
             Boolean[] inTransactionSink
     ) throws SQLException {
         int effectiveTimeout = timeoutMillis > 0 ? timeoutMillis : config.getSocketTimeoutMillis();
@@ -208,8 +217,8 @@ final class CoordinatorHttpClient {
                 builder.build(),
                 HttpResponse.BodyHandlers.ofInputStream()
         );
-        if (activeFutureHolder != null && activeFutureHolder.length > 0) {
-            activeFutureHolder[0] = future;
+        if (activeFutureRef != null) {
+            activeFutureRef.set(future);
         }
 
         HttpResponse<InputStream> response;
@@ -223,17 +232,30 @@ final class CoordinatorHttpClient {
             throw new SQLException("Query execution interrupted", "57014", e);
         } catch (ExecutionException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (cause instanceof HttpConnectTimeoutException) {
+                CoordinatorConfig.Endpoint ep = config.getEndpoints().get(endpointIndex);
+                throw CoordinatorExceptions.connectionFailed(
+                        "Connect timeout to " + ep.host + ":" + ep.port + ": " + cause.getMessage(),
+                        cause
+                );
+            }
             if (cause instanceof HttpTimeoutException) {
                 throw CoordinatorExceptions.timeout("Query timed out after " + effectiveTimeout + " ms", cause);
             }
             CoordinatorConfig.Endpoint ep = config.getEndpoints().get(endpointIndex);
-            throw CoordinatorExceptions.connectionFailed(
-                    "Failed to execute HTTP request against " + ep.host + ":" + ep.port + ": " + cause.getMessage(),
+            if (isPreConnectFailure(cause)) {
+                throw CoordinatorExceptions.connectionFailed(
+                        "Failed to connect to " + ep.host + ":" + ep.port + ": " + cause.getMessage(),
+                        cause
+                );
+            }
+            throw CoordinatorExceptions.ioFailed(
+                    "HTTP I/O failure against " + ep.host + ":" + ep.port + ": " + cause.getMessage(),
                     cause
             );
         } finally {
-            if (activeFutureHolder != null && activeFutureHolder.length > 0) {
-                activeFutureHolder[0] = null;
+            if (activeFutureRef != null) {
+                activeFutureRef.compareAndSet(future, null);
             }
         }
 
@@ -259,28 +281,77 @@ final class CoordinatorHttpClient {
         throw CoordinatorExceptions.fromHttpError(status, errorBody);
     }
 
+    private static boolean isPreConnectFailure(Throwable err) {
+        Throwable cur = err;
+        int depth = 0;
+        while (cur != null && depth < 8) {
+            if (cur instanceof ConnectException
+                    || cur instanceof UnknownHostException
+                    || cur instanceof UnresolvedAddressException
+                    || cur instanceof HttpConnectTimeoutException) {
+                return true;
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
+    }
+
     private static boolean shouldFailover(SQLException e, boolean isReadOnly) {
         int code = e.getErrorCode();
         if (code == ERR_NOT_METASTORE_LEADER || code == ERR_NO_METASTORE_QUORUM || code == ERR_SHARD_FAILOVER) {
             return true;
         }
         String state = e.getSQLState();
+        // 08001 is strictly pre-connect dial failure (safe for both reads and writes).
         if ("08001".equals(state)) {
             return true;
         }
-        return isReadOnly && "53300".equals(state);
+        // Read-only queries may also fail over on 503/53300 and post-connect I/O or 502 (08006).
+        return isReadOnly && ("53300".equals(state) || "08006".equals(state));
     }
 
-    /**
-     * Best-effort explicit close of a server-side HTTP session via {@code POST /?session_id=...&session_close=1}.
-     * Rolls back any uncommitted transaction on the server immediately.
-     */
+    void forgetSessionPin(String sessionId) {
+        if (sessionId != null && !sessionId.isEmpty()) {
+            sessionPins.remove(sessionId);
+        }
+    }
+
+    private Integer getPinnedEndpoint(String sessionId) {
+        SessionPinEntry entry = sessionPins.get(sessionId);
+        if (entry == null) {
+            return null;
+        }
+        if (System.currentTimeMillis() > entry.expiresAtMillis) {
+            sessionPins.remove(sessionId, entry);
+            return null;
+        }
+        return entry.endpointIndex;
+    }
+
+    private void pinEndpoint(String sessionId, int idx, int timeoutSeconds) {
+        long ttlMs = Math.max(timeoutSeconds, CoordinatorConfig.DEFAULT_SESSION_TIMEOUT_SECONDS) * 1000L + 30_000L;
+        sessionPins.put(sessionId, new SessionPinEntry(idx, System.currentTimeMillis() + ttlMs));
+        if (sessionPins.size() > 4096) {
+            long now = System.currentTimeMillis();
+            sessionPins.entrySet().removeIf(e -> now > e.getValue().expiresAtMillis);
+        }
+    }
+
+    private void touchPinnedEndpoint(String sessionId, int timeoutSeconds) {
+        SessionPinEntry entry = sessionPins.get(sessionId);
+        if (entry != null) {
+            long ttlMs = Math.max(timeoutSeconds, CoordinatorConfig.DEFAULT_SESSION_TIMEOUT_SECONDS) * 1000L + 30_000L;
+            entry.expiresAtMillis = System.currentTimeMillis() + ttlMs;
+        }
+    }
+
     void closeSession(String sessionId, int timeoutMillis) {
         if (sessionId == null || sessionId.isEmpty()) {
             return;
         }
-        Integer pinned = sessionPins.remove(sessionId);
-        int idx = pinned != null ? pinned : Math.floorMod(activeEndpointIndex.get(), config.getEndpoints().size());
+        SessionPinEntry removed = sessionPins.remove(sessionId);
+        int idx = removed != null ? removed.endpointIndex : Math.floorMod(activeEndpointIndex.get(), config.getEndpoints().size());
         int effectiveTimeout = timeoutMillis > 0 ? Math.min(timeoutMillis, 5_000) : 5_000;
         try {
             URI uri = config.closeSessionUri(idx, sessionId);
@@ -310,10 +381,26 @@ final class CoordinatorHttpClient {
     }
 
     private HttpRequest.Builder baseRequest(URI uri, int timeoutMillis) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
-                .header("User-Agent", config.getClientName());
-        if (authorizationHeader != null) {
-            builder.header("Authorization", authorizationHeader);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(uri);
+        Map<String, String> merged = new LinkedHashMap<>();
+        Map<String, String> lowerKey = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : config.getHeaders().entrySet()) {
+            String k = e.getKey();
+            String lk = k.toLowerCase(Locale.ROOT);
+            String prev = lowerKey.put(lk, k);
+            if (prev != null && !prev.equals(k)) {
+                merged.remove(prev);
+            }
+            merged.put(k, e.getValue());
+        }
+        if (!lowerKey.containsKey("user-agent")) {
+            merged.put("User-Agent", config.getClientName());
+        }
+        if (authorizationHeader != null && !lowerKey.containsKey("authorization")) {
+            merged.put("Authorization", authorizationHeader);
+        }
+        for (Map.Entry<String, String> e : merged.entrySet()) {
+            builder.header(e.getKey(), e.getValue());
         }
         if (timeoutMillis > 0) {
             builder.timeout(Duration.ofMillis(timeoutMillis));
@@ -329,10 +416,30 @@ final class CoordinatorHttpClient {
             builder.connectTimeout(Duration.ofMillis(config.getConnectTimeoutMillis()));
         }
         if (config.isSsl()) {
+            SSLParameters sslParams = new SSLParameters();
+            sslParams.setProtocols(new String[]{"TLSv1.3", "TLSv1.2"});
+            builder.sslParameters(sslParams);
+
+            TrustManager[] trustManagers = null;
             if (!config.isSslVerify()) {
-                builder.sslContext(createTrustAllSslContext());
+                trustManagers = createTrustAllManagers();
             } else if (config.getSslCa() != null) {
-                builder.sslContext(createCustomCaSslContext(config.getSslCa()));
+                trustManagers = createCustomCaTrustManagers(config.getSslCa());
+            }
+
+            KeyManager[] keyManagers = null;
+            if (config.getSslCert() != null && config.getSslKey() != null) {
+                keyManagers = createMtlsKeyManagers(config.getSslCert(), config.getSslKey());
+            }
+
+            if (trustManagers != null || keyManagers != null) {
+                try {
+                    SSLContext sslContext = SSLContext.getInstance("TLS");
+                    sslContext.init(keyManagers, trustManagers, new SecureRandom());
+                    builder.sslContext(sslContext);
+                } catch (GeneralSecurityException e) {
+                    throw CoordinatorExceptions.connectionFailed("Failed to initialize TLS context: " + e.getMessage(), e);
+                }
             }
         }
         return builder.build();
@@ -347,7 +454,7 @@ final class CoordinatorHttpClient {
         return "Basic " + encoded;
     }
 
-    private static SSLContext createCustomCaSslContext(String pemPath) throws SQLException {
+    private static TrustManager[] createCustomCaTrustManagers(String pemPath) throws SQLException {
         try {
             byte[] pemBytes = Files.readAllBytes(Path.of(pemPath));
             CertificateFactory cf = CertificateFactory.getInstance("X.509");
@@ -363,9 +470,7 @@ final class CoordinatorHttpClient {
             }
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             tmf.init(ks);
-            SSLContext sslContext = SSLContext.getInstance("TLS");
-            sslContext.init(null, tmf.getTrustManagers(), new SecureRandom());
-            return sslContext;
+            return tmf.getTrustManagers();
         } catch (SQLException e) {
             throw e;
         } catch (IOException | GeneralSecurityException e) {
@@ -373,30 +478,68 @@ final class CoordinatorHttpClient {
         }
     }
 
-    private static SSLContext createTrustAllSslContext() throws SQLException {
+    private static KeyManager[] createMtlsKeyManagers(String certPath, String keyPath) throws SQLException {
         try {
-            TrustManager[] trustAll = new TrustManager[]{
-                    new X509TrustManager() {
-                        @Override
-                        public void checkClientTrusted(X509Certificate[] chain, String authType) {
-                        }
+            byte[] certBytes = Files.readAllBytes(Path.of(certPath));
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            Collection<? extends Certificate> certs = cf.generateCertificates(new ByteArrayInputStream(certBytes));
+            if (certs.isEmpty()) {
+                throw CoordinatorExceptions.invalidArgument("No X.509 certificates found in sslCert file: " + certPath);
+            }
+            Certificate[] chain = certs.toArray(new Certificate[0]);
 
-                        @Override
-                        public void checkServerTrusted(X509Certificate[] chain, String authType) {
-                        }
+            String keyPem = Files.readString(Path.of(keyPath), StandardCharsets.UTF_8);
+            PrivateKey privateKey = parsePkcs8PrivateKey(keyPem);
 
-                        @Override
-                        public X509Certificate[] getAcceptedIssuers() {
-                            return new X509Certificate[0];
-                        }
-                    }
-            };
-            SSLContext sslContext = SSLContext.getInstance("TLS");
-            sslContext.init(null, trustAll, new SecureRandom());
-            return sslContext;
-        } catch (GeneralSecurityException e) {
-            throw CoordinatorExceptions.connectionFailed("Failed to initialize TLS context", e);
+            KeyStore ks = KeyStore.getInstance("PKCS12");
+            char[] pass = new char[0];
+            ks.load(null, pass);
+            ks.setKeyEntry("client", privateKey, pass, chain);
+
+            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(ks, pass);
+            return kmf.getKeyManagers();
+        } catch (SQLException e) {
+            throw e;
+        } catch (IOException | GeneralSecurityException e) {
+            throw CoordinatorExceptions.connectionFailed("Failed to load mTLS client cert/key: " + e.getMessage(), e);
         }
+    }
+
+    private static PrivateKey parsePkcs8PrivateKey(String pem) throws GeneralSecurityException {
+        String stripped = pem
+                .replaceAll("-----BEGIN [A-Z ]+-----", "")
+                .replaceAll("-----END [A-Z ]+-----", "")
+                .replaceAll("\\s+", "");
+        byte[] der = Base64.getDecoder().decode(stripped);
+        PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(der);
+        for (String alg : new String[]{"RSA", "EC", "Ed25519"}) {
+            try {
+                return KeyFactory.getInstance(alg).generatePrivate(spec);
+            } catch (GeneralSecurityException ignored) {
+                // Try next algorithm.
+            }
+        }
+        throw new GeneralSecurityException("Unsupported PKCS#8 private key algorithm (expected RSA, EC, or Ed25519)");
+    }
+
+    private static TrustManager[] createTrustAllManagers() {
+        return new TrustManager[]{
+                new X509TrustManager() {
+                    @Override
+                    public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                    }
+
+                    @Override
+                    public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                    }
+
+                    @Override
+                    public X509Certificate[] getAcceptedIssuers() {
+                        return new X509Certificate[0];
+                    }
+                }
+        };
     }
 
     static final class SessionOptions {

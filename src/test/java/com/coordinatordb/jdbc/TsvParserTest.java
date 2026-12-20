@@ -47,4 +47,24 @@ class TsvParserTest {
         String[] row = TsvParser.parseDataLine("['it\\\\'s']", types);
         assertEquals("['it\\'s']", row[0]);
     }
+
+    @Test
+    void rejectsTruncatedDataRowAndPreservesBareCarriageReturn() throws Exception {
+        CoordinatorColumnType[] types = {
+                CoordinatorColumnType.parse("Int64"),
+                CoordinatorColumnType.parse("String")
+        };
+        assertThrows(java.sql.SQLException.class,
+                () -> TsvParser.parseDataLineBytes("42".getBytes(java.nio.charset.StandardCharsets.UTF_8), types));
+
+        byte[] rawStream = "42\ta\rb\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try (TsvParser.ByteLineReader reader = new TsvParser.ByteLineReader(new java.io.ByteArrayInputStream(rawStream))) {
+            byte[] line = reader.readLine();
+            assertNotNull(line);
+            byte[][] cells = TsvParser.parseDataLineBytes(line, types);
+            assertEquals("42", new String(cells[0], java.nio.charset.StandardCharsets.UTF_8));
+            assertEquals("a\rb", new String(cells[1], java.nio.charset.StandardCharsets.UTF_8));
+            assertNull(reader.readLine());
+        }
+    }
 }

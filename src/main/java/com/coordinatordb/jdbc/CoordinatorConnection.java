@@ -24,6 +24,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * JDBC {@link Connection} over CoordinatorDB's HTTP SQL API.
@@ -48,6 +49,7 @@ final class CoordinatorConnection implements Connection {
     private volatile boolean autoCommit = true;
     private volatile String sessionId;
     private volatile boolean txActive = false;
+    private volatile AutoCloseable activeSessionStream;
     private volatile boolean closed = false;
     private volatile int networkTimeoutMillis;
     private volatile CoordinatorDatabaseMetaData metaData;
@@ -82,6 +84,34 @@ final class CoordinatorConnection implements Connection {
         return !autoCommit && sessionId != null;
     }
 
+    void registerActiveSessionStream(AutoCloseable stream) {
+        if (!autoCommit) {
+            synchronized (sessionLock) {
+                this.activeSessionStream = stream;
+            }
+        }
+    }
+
+    void releaseActiveSessionStream(AutoCloseable stream) {
+        synchronized (sessionLock) {
+            if (this.activeSessionStream == stream) {
+                this.activeSessionStream = null;
+            }
+        }
+    }
+
+    private void closeActiveSessionStreamLocked() {
+        AutoCloseable active = this.activeSessionStream;
+        this.activeSessionStream = null;
+        if (active != null) {
+            try {
+                active.close();
+            } catch (Exception ignored) {
+                // Best-effort close before session_close=1 or new control statement.
+            }
+        }
+    }
+
     /**
      * Executes a SQL statement using either stateless HTTP ({@code autoCommit == true})
      * or the active stateful HTTP session ({@code autoCommit == false}), lazily starting
@@ -91,7 +121,7 @@ final class CoordinatorConnection implements Connection {
             String sql,
             Map<String, String> queryParams,
             int timeoutMillis,
-            CompletableFuture<?>[] activeFutureHolder
+            AtomicReference<CompletableFuture<?>> activeFutureRef
     ) throws SQLException {
         if (autoCommit) {
             return httpClient.execute(
@@ -101,7 +131,7 @@ final class CoordinatorConnection implements Connection {
                     null,
                     readOnly,
                     timeoutMillis,
-                    activeFutureHolder,
+                    activeFutureRef,
                     null
             );
         }
@@ -109,13 +139,21 @@ final class CoordinatorConnection implements Connection {
         String activeSessionId;
         synchronized (sessionLock) {
             checkOpen();
+            if (this.activeSessionStream != null) {
+                throw new SQLException(
+                        "Session has an open streaming ResultSet; close it before executing another statement",
+                        "25000"
+                );
+            }
             if (!txActive && !SqlUtils.isTransactionBoundary(sql)) {
                 beginTransactionOnSessionLocked(sessionId, true, timeoutMillis);
             }
             activeSessionId = sessionId;
         }
 
-        boolean useGet = readOnly && SqlUtils.isReadOnlyQuery(sql);
+        // Enforce read-only mode via HTTP GET on read-only sessions (BEGIN/COMMIT/ROLLBACK/SAVEPOINT
+        // always run through beginTransactionOnSessionLocked / executeSessionControlLocked with POST).
+        boolean useGet = readOnly;
         CoordinatorHttpClient.SessionOptions sessionOpts = new CoordinatorHttpClient.SessionOptions(
                 activeSessionId,
                 config.getSessionTimeoutSeconds(),
@@ -130,7 +168,7 @@ final class CoordinatorConnection implements Connection {
                     sessionOpts,
                     useGet,
                     timeoutMillis,
-                    activeFutureHolder,
+                    activeFutureRef,
                     inTxSink
             );
         } finally {
@@ -313,10 +351,16 @@ final class CoordinatorConnection implements Connection {
             }
             if (!autoCommit) {
                 String newSessionId = UUID.randomUUID().toString();
-                beginTransactionOnSessionLocked(newSessionId, false, networkTimeoutMillis);
+                try {
+                    beginTransactionOnSessionLocked(newSessionId, false, networkTimeoutMillis);
+                } catch (SQLException e) {
+                    httpClient.forgetSessionPin(newSessionId);
+                    throw e;
+                }
                 this.sessionId = newSessionId;
                 this.autoCommit = false;
             } else {
+                closeActiveSessionStreamLocked();
                 String oldSessionId = this.sessionId;
                 SQLException commitFailure = null;
                 if (this.txActive && oldSessionId != null) {
@@ -381,14 +425,24 @@ final class CoordinatorConnection implements Connection {
     @Override
     public void close() {
         String oldSessionId;
+        AutoCloseable activeStream;
         synchronized (sessionLock) {
             if (closed) {
                 return;
             }
             closed = true;
+            activeStream = this.activeSessionStream;
+            this.activeSessionStream = null;
             oldSessionId = this.sessionId;
             this.sessionId = null;
             this.txActive = false;
+        }
+        if (activeStream != null) {
+            try {
+                activeStream.close();
+            } catch (Exception ignored) {
+                // Close active streaming cursor before session_close=1 so server accepts it.
+            }
         }
         if (oldSessionId != null) {
             httpClient.closeSession(oldSessionId, config.getConnectTimeoutMillis());
@@ -473,16 +527,15 @@ final class CoordinatorConnection implements Connection {
     public void setTransactionIsolation(int level) throws SQLException {
         checkOpen();
         switch (level) {
+            case TRANSACTION_REPEATABLE_READ:
+                return;
             case TRANSACTION_READ_UNCOMMITTED:
             case TRANSACTION_READ_COMMITTED:
-            case TRANSACTION_REPEATABLE_READ:
-                // CoordinatorDB MVCC Snapshot Isolation satisfies READ UNCOMMITTED,
-                // READ COMMITTED, and REPEATABLE READ without weakening guarantees.
-                return;
             case TRANSACTION_SERIALIZABLE:
-                throw CoordinatorExceptions.unsupported("TRANSACTION_SERIALIZABLE (CoordinatorDB provides MVCC Snapshot Isolation / REPEATABLE READ)");
             case TRANSACTION_NONE:
-                throw CoordinatorExceptions.unsupported("TRANSACTION_NONE");
+                throw CoordinatorExceptions.unsupported(
+                        "isolation level " + level + " (CoordinatorDB supports MVCC Snapshot Isolation / REPEATABLE READ)"
+                );
             default:
                 throw CoordinatorExceptions.invalidArgument("Invalid transaction isolation level: " + level);
         }

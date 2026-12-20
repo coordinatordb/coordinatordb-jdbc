@@ -58,15 +58,17 @@ final class CoordinatorResultSet implements ResultSet {
     private final long maxRows;
 
     // Streaming source (mutually exclusive with inMemoryRows).
-    private final BufferedReader reader;
+    private final TsvParser.ByteLineReader reader;
     private final AutoCloseable underlyingResource;
-    private String prefetchedLine;
+    private byte[] prefetchedLine;
+    private boolean prefetchedChecked = false;
     private final boolean rawLineMode;
 
     // In-memory source (for DatabaseMetaData).
     private final List<String[]> inMemoryRows;
     private int inMemoryCursor = -1;
 
+    private byte[][] currentRowBytes;
     private String[] currentRow;
     private long rowNumber = 0;
     private boolean beforeFirst = true;
@@ -78,9 +80,9 @@ final class CoordinatorResultSet implements ResultSet {
     private CoordinatorResultSet(
             Statement statement,
             CoordinatorResultSetMetaData metaData,
-            BufferedReader reader,
+            TsvParser.ByteLineReader reader,
             AutoCloseable underlyingResource,
-            String prefetchedLine,
+            byte[] prefetchedLine,
             boolean rawLineMode,
             List<String[]> inMemoryRows,
             long maxRows
@@ -90,6 +92,7 @@ final class CoordinatorResultSet implements ResultSet {
         this.reader = reader;
         this.underlyingResource = underlyingResource;
         this.prefetchedLine = prefetchedLine;
+        this.prefetchedChecked = prefetchedLine != null;
         this.rawLineMode = rawLineMode;
         this.inMemoryRows = inMemoryRows;
         this.maxRows = maxRows;
@@ -98,34 +101,46 @@ final class CoordinatorResultSet implements ResultSet {
 
     /**
      * Parses the two header lines of a {@code tsv_with_column_names_and_types} HTTP stream
-     * and returns a streaming {@link CoordinatorResultSet}, or {@code null} if the response
-     * body is empty (e.g. DDL or DML without returning rows).
-     *
-     * <p>When the server responds with a non-empty body without {@code header=present}
-     * (for example, an explicit {@code FORMAT json_lines} or a {@code BEGIN; SELECT ...; COMMIT;}
-     * transaction), returns a single-column {@code result} stream preserving every response line.
+     * using byte-accurate framing (preserving arbitrary binary and non-UTF-8 bytes) and returns
+     * a streaming {@link CoordinatorResultSet}, or {@code null} if the response body is empty.
      */
     static CoordinatorResultSet fromTsvStream(
             Statement statement,
             CoordinatorHttpClient.HttpQueryResponse response,
             long maxRows
     ) throws SQLException {
-        BufferedReader reader = new BufferedReader(
-                new InputStreamReader(response.body, StandardCharsets.UTF_8),
-                64 * 1024
-        );
+        return fromTsvStream(statement, response, maxRows, false);
+    }
+
+    static CoordinatorResultSet fromTsvStream(
+            Statement statement,
+            CoordinatorHttpClient.HttpQueryResponse response,
+            long maxRows,
+            boolean allowHeaderlessTsvRawLine
+    ) throws SQLException {
+        TsvParser.ByteLineReader reader = new TsvParser.ByteLineReader(response.body);
         try {
-            String firstLine = reader.readLine();
+            String ctLower = response.contentType == null ? "" : response.contentType.toLowerCase(Locale.ROOT);
+            byte[] firstLine = reader.readLine();
             if (firstLine == null) {
                 closeQuietly(reader);
                 closeQuietly(response);
                 return null;
             }
             if (!response.hasHeader) {
-                if (firstLine.isEmpty()) {
+                if (firstLine.length == 0) {
                     closeQuietly(reader);
                     closeQuietly(response);
                     return null;
+                }
+                if (ctLower.contains("text/tab-separated-values") && !allowHeaderlessTsvRawLine) {
+                    closeQuietly(reader);
+                    closeQuietly(response);
+                    throw new SQLException(
+                            "Query returned headerless TSV (" + response.contentType
+                                    + "); remove explicit FORMAT clause or use FORMAT tsv_with_column_names_and_types",
+                            "22000"
+                    );
                 }
                 CoordinatorResultSetMetaData meta = new CoordinatorResultSetMetaData(
                         new String[]{"result"},
@@ -133,26 +148,25 @@ final class CoordinatorResultSet implements ResultSet {
                 );
                 return new CoordinatorResultSet(statement, meta, reader, response, firstLine, true, null, maxRows);
             }
-            String[] names = TsvParser.parseHeaderLine(firstLine);
-            String typesLine = reader.readLine();
+            String[] names = TsvParser.parseHeaderLineBytes(firstLine);
+            byte[] typesLine = reader.readLine();
+            if (typesLine == null) {
+                closeQuietly(reader);
+                closeQuietly(response);
+                throw new SQLException("Unexpected EOF while reading CoordinatorDB column types header", "08006");
+            }
+            String[] rawTypes = TsvParser.parseHeaderLineBytes(typesLine);
             CoordinatorColumnType[] types = new CoordinatorColumnType[names.length];
-            if (typesLine != null) {
-                String[] rawTypes = TsvParser.parseHeaderLine(typesLine);
-                for (int i = 0; i < names.length; i++) {
-                    String rawType = i < rawTypes.length ? rawTypes[i] : "String";
-                    types[i] = CoordinatorColumnType.parse(rawType);
-                }
-            } else {
-                for (int i = 0; i < names.length; i++) {
-                    types[i] = CoordinatorColumnType.parse("String");
-                }
+            for (int i = 0; i < names.length; i++) {
+                String rawType = i < rawTypes.length ? rawTypes[i] : "String";
+                types[i] = CoordinatorColumnType.parse(rawType);
             }
             CoordinatorResultSetMetaData meta = new CoordinatorResultSetMetaData(names, types);
             return new CoordinatorResultSet(statement, meta, reader, response, null, false, null, maxRows);
         } catch (IOException e) {
             closeQuietly(reader);
             closeQuietly(response);
-            throw CoordinatorExceptions.connectionFailed("Failed reading CoordinatorDB HTTP response headers", e);
+            throw CoordinatorExceptions.ioFailed("Failed reading CoordinatorDB HTTP response headers", e);
         }
     }
 
@@ -211,27 +225,30 @@ final class CoordinatorResultSet implements ResultSet {
         }
 
         try {
-            String line;
-            if (prefetchedLine != null) {
+            byte[] line;
+            if (prefetchedChecked) {
                 line = prefetchedLine;
                 prefetchedLine = null;
+                prefetchedChecked = false;
             } else {
                 line = reader.readLine();
             }
             if (line == null) {
+                currentRowBytes = null;
                 currentRow = null;
                 beforeFirst = false;
                 afterLast = true;
                 return false;
             }
-            currentRow = rawLineMode
-                    ? new String[]{line}
-                    : TsvParser.parseDataLine(line, metaData.getColumnTypesArray());
+            currentRowBytes = rawLineMode
+                    ? new byte[][]{line}
+                    : TsvParser.parseDataLineBytes(line, metaData.getColumnTypesArray());
+            currentRow = new String[currentRowBytes.length];
             beforeFirst = false;
             rowNumber++;
             return true;
         } catch (IOException e) {
-            throw CoordinatorExceptions.connectionFailed("Failed reading next row from CoordinatorDB stream", e);
+            throw CoordinatorExceptions.ioFailed("Failed reading next row from CoordinatorDB stream", e);
         }
     }
 
@@ -241,6 +258,7 @@ final class CoordinatorResultSet implements ResultSet {
             return;
         }
         closed = true;
+        currentRowBytes = null;
         currentRow = null;
         closeQuietly(reader);
         closeQuietly(underlyingResource);
@@ -273,6 +291,26 @@ final class CoordinatorResultSet implements ResultSet {
         return idx;
     }
 
+    private byte[] rawBytes(int columnIndex) throws SQLException {
+        checkOpen();
+        if (currentRow == null) {
+            throw new SQLException("ResultSet cursor is not positioned on a valid row", "24000");
+        }
+        if (columnIndex < 1 || columnIndex > metaData.getColumnCount()) {
+            throw CoordinatorExceptions.invalidArgument(
+                    "Column index out of range: " + columnIndex + " (expected 1.." + metaData.getColumnCount() + ")"
+            );
+        }
+        if (currentRowBytes != null) {
+            byte[] b = currentRowBytes[columnIndex - 1];
+            lastWasNull = (b == null);
+            return b == null ? null : java.util.Arrays.copyOf(b, b.length);
+        }
+        String value = currentRow[columnIndex - 1];
+        lastWasNull = (value == null);
+        return value == null ? null : value.getBytes(StandardCharsets.UTF_8);
+    }
+
     private String rawValue(int columnIndex) throws SQLException {
         checkOpen();
         if (currentRow == null) {
@@ -283,7 +321,22 @@ final class CoordinatorResultSet implements ResultSet {
                     "Column index out of range: " + columnIndex + " (expected 1.." + metaData.getColumnCount() + ")"
             );
         }
-        String value = currentRow[columnIndex - 1];
+        int idx = columnIndex - 1;
+        if (currentRowBytes != null) {
+            byte[] b = currentRowBytes[idx];
+            if (b == null) {
+                lastWasNull = true;
+                return null;
+            }
+            String cached = currentRow[idx];
+            if (cached == null) {
+                cached = new String(b, StandardCharsets.UTF_8);
+                currentRow[idx] = cached;
+            }
+            lastWasNull = false;
+            return cached;
+        }
+        String value = currentRow[idx];
         lastWasNull = (value == null);
         return value;
     }
@@ -505,8 +558,7 @@ final class CoordinatorResultSet implements ResultSet {
 
     @Override
     public byte[] getBytes(int columnIndex) throws SQLException {
-        String val = rawValue(columnIndex);
-        return val == null ? null : val.getBytes(StandardCharsets.UTF_8);
+        return rawBytes(columnIndex);
     }
 
     @Override
@@ -555,7 +607,7 @@ final class CoordinatorResultSet implements ResultSet {
         if (val == null) {
             return null;
         }
-        return Time.valueOf(parseLocalTime(columnIndex, val));
+        return parseSqlTime(columnIndex, val, null);
     }
 
     @Override
@@ -565,7 +617,11 @@ final class CoordinatorResultSet implements ResultSet {
 
     @Override
     public Time getTime(int columnIndex, Calendar cal) throws SQLException {
-        return getTime(columnIndex);
+        String val = rawValue(columnIndex);
+        if (val == null) {
+            return null;
+        }
+        return parseSqlTime(columnIndex, val, cal);
     }
 
     @Override
@@ -857,7 +913,21 @@ final class CoordinatorResultSet implements ResultSet {
     @Override
     public boolean isBeforeFirst() throws SQLException {
         checkOpen();
-        return beforeFirst;
+        if (!beforeFirst) {
+            return false;
+        }
+        if (inMemoryRows != null) {
+            return !inMemoryRows.isEmpty();
+        }
+        if (!prefetchedChecked) {
+            try {
+                prefetchedLine = reader.readLine();
+                prefetchedChecked = true;
+            } catch (IOException e) {
+                throw CoordinatorExceptions.ioFailed("Failed peeking first row from CoordinatorDB stream", e);
+            }
+        }
+        return prefetchedLine != null;
     }
 
     @Override
@@ -1026,6 +1096,20 @@ final class CoordinatorResultSet implements ResultSet {
         }
     }
 
+    private Time parseSqlTime(int columnIndex, String val, Calendar cal) throws SQLException {
+        LocalTime lt = parseLocalTime(columnIndex, val);
+        if (cal != null) {
+            Calendar copy = (Calendar) cal.clone();
+            copy.clear();
+            copy.set(1970, Calendar.JANUARY, 1, lt.getHour(), lt.getMinute(), lt.getSecond());
+            copy.set(Calendar.MILLISECOND, lt.getNano() / 1_000_000);
+            return new Time(copy.getTimeInMillis());
+        }
+        Time base = Time.valueOf(lt);
+        int millis = lt.getNano() / 1_000_000;
+        return millis == 0 ? base : new Time(base.getTime() + millis);
+    }
+
     private LocalTime parseLocalTime(int columnIndex, String val) throws SQLException {
         String trimmed = val.trim();
         try {
@@ -1036,8 +1120,40 @@ final class CoordinatorResultSet implements ResultSet {
             if (sep >= 0 && sep + 1 < trimmed.length()) {
                 trimmed = trimmed.substring(sep + 1);
             }
+            // CoordinatorDB Time/Time64 supports signed and >= 24:00:00 durations (-999:59:59..+999:59:59).
+            boolean negative = trimmed.startsWith("-");
+            String unsigned = (negative || trimmed.startsWith("+")) ? trimmed.substring(1) : trimmed;
+            int firstColon = unsigned.indexOf(':');
+            if (firstColon > 0) {
+                int secondColon = unsigned.indexOf(':', firstColon + 1);
+                if (secondColon > firstColon) {
+                    int hours = Integer.parseInt(unsigned.substring(0, firstColon));
+                    int minutes = Integer.parseInt(unsigned.substring(firstColon + 1, secondColon));
+                    String secPart = unsigned.substring(secondColon + 1);
+                    int dot = secPart.indexOf('.');
+                    int seconds = Integer.parseInt(dot >= 0 ? secPart.substring(0, dot) : secPart);
+                    int nanos = 0;
+                    if (dot >= 0) {
+                        String frac = secPart.substring(dot + 1);
+                        if (frac.length() > 9) {
+                            frac = frac.substring(0, 9);
+                        }
+                        while (frac.length() < 9) {
+                            frac += "0";
+                        }
+                        nanos = Integer.parseInt(frac);
+                    }
+                    long totalNanos = (((hours * 3600L) + (minutes * 60L) + seconds) * 1_000_000_000L) + nanos;
+                    if (negative) {
+                        totalNanos = -totalNanos;
+                    }
+                    long dayNanos = 86_400_000_000_000L;
+                    long modNanos = Math.floorMod(totalNanos, dayNanos);
+                    return LocalTime.ofNanoOfDay(modNanos);
+                }
+            }
             return LocalTime.parse(trimmed);
-        } catch (DateTimeParseException e) {
+        } catch (DateTimeParseException | NumberFormatException e) {
             throw conversionError(columnIndex, val, "Time", e);
         }
     }
