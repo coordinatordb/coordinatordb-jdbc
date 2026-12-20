@@ -226,6 +226,7 @@ Built JARs are written to `target/coordinatordb-jdbc-<version>.jar`.
 - **Database Repository**: [github.com/coordinatordb/coordinatordb](https://github.com/coordinatordb/coordinatordb)
 - **Documentation**: [coordinatordb.com/docs](https://coordinatordb.com/docs/overview)
 - **HTTP SQL API**: [coordinatordb.com/docs/server/http-api](https://coordinatordb.com/docs/server/http-api)
+- **Go Client**: [github.com/coordinatordb/coordinatordb-go](https://github.com/coordinatordb/coordinatordb-go)
 - **Homebrew Tap**: [github.com/coordinatordb/homebrew-tap](https://github.com/coordinatordb/homebrew-tap)
 - **Agent Skills**: [github.com/coordinatordb/agent-skills](https://github.com/coordinatordb/agent-skills)
 - **License**: [Elastic License 2.0 (ELv2)](LICENSE)
