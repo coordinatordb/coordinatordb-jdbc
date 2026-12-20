@@ -28,7 +28,7 @@ final class SqlUtils {
     static final String TSV_WITH_TYPES_FORMAT = "tsv_with_column_names_and_types";
 
     private static final Set<String> RESULT_KEYWORDS = Set.of(
-            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS", "VALUES", "TABLE"
+            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS", "VALUES", "TABLE", "EXECUTE", "CALL"
     );
 
     private static final Set<String> READ_ONLY_KEYWORDS = Set.of(
@@ -76,7 +76,13 @@ final class SqlUtils {
         }
         if ("WITH".equals(kw)) {
             // CTEs can precede SELECT or INSERT/DELETE/UPDATE; check for top-level INSERT/UPDATE/DELETE.
-            return !containsTopLevelDmlAfterWith(sql);
+            if (!containsTopLevelDmlAfterWith(sql)) {
+                return true;
+            }
+            return containsTopLevelKeyword(sql, "RETURNING");
+        }
+        if ("INSERT".equals(kw) || "UPDATE".equals(kw) || "DELETE".equals(kw)) {
+            return containsTopLevelKeyword(sql, "RETURNING");
         }
         return RESULT_KEYWORDS.contains(kw);
     }
@@ -224,10 +230,19 @@ final class SqlUtils {
             char c = sql.charAt(i);
             if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 i = skipLineComment(sql, i + 2, len);
+            } else if (c == '#') {
+                i = skipLineComment(sql, i + 1, len);
             } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
                 i = skipBlockComment(sql, i + 2, len);
             } else if (c == '\'' || c == '"' || c == '`') {
                 i = skipQuoted(sql, i, len, c);
+            } else if (c == '$') {
+                int tagEnd = matchDollarTag(sql, i, len);
+                if (tagEnd > 0) {
+                    i = skipDollarQuoted(sql, i, tagEnd, len);
+                } else {
+                    i++;
+                }
             } else if (c == '?') {
                 parts.add(sql.substring(segmentStart, i));
                 i++;
@@ -474,6 +489,13 @@ final class SqlUtils {
             char c = sql.charAt(i);
             if (c == '\'' || c == '"' || c == '`') {
                 i = skipQuoted(sql, i, len, c);
+            } else if (c == '$') {
+                int tagEnd = matchDollarTag(sql, i, len);
+                if (tagEnd > 0) {
+                    i = skipDollarQuoted(sql, i, tagEnd, len);
+                } else {
+                    i++;
+                }
             } else if (c == '(') {
                 depth++;
                 i++;
@@ -490,6 +512,44 @@ final class SqlUtils {
                     if ("SELECT".equals(up)) {
                         return false;
                     }
+                }
+                i += word.length();
+            } else {
+                i++;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsTopLevelKeyword(String sql, String targetUpper) {
+        int len = sql.length();
+        int i = 0;
+        int depth = 0;
+        while (i < len) {
+            i = skipWhitespaceAndComments(sql, i, len);
+            if (i >= len) {
+                break;
+            }
+            char c = sql.charAt(i);
+            if (c == '\'' || c == '"' || c == '`') {
+                i = skipQuoted(sql, i, len, c);
+            } else if (c == '$') {
+                int tagEnd = matchDollarTag(sql, i, len);
+                if (tagEnd > 0) {
+                    i = skipDollarQuoted(sql, i, tagEnd, len);
+                } else {
+                    i++;
+                }
+            } else if (c == '(') {
+                depth++;
+                i++;
+            } else if (c == ')') {
+                depth = Math.max(0, depth - 1);
+                i++;
+            } else if (isWordStart(c)) {
+                String word = readWord(sql, i, len);
+                if (depth == 0 && targetUpper.equalsIgnoreCase(word)) {
+                    return true;
                 }
                 i += word.length();
             } else {
@@ -535,6 +595,20 @@ final class SqlUtils {
                     tokens.add(sql.substring(i, end));
                 }
                 i = end;
+            } else if (c == '$') {
+                int tagEnd = matchDollarTag(sql, i, len);
+                if (tagEnd > 0) {
+                    int end = skipDollarQuoted(sql, i, tagEnd, len);
+                    if (depth == 0) {
+                        tokens.add(sql.substring(i, end));
+                    }
+                    i = end;
+                } else {
+                    if (depth == 0) {
+                        tokens.add("$");
+                    }
+                    i++;
+                }
             } else if (isWordStart(c)) {
                 String word = readWord(sql, i, len);
                 if (depth == 0) {
@@ -556,6 +630,12 @@ final class SqlUtils {
         if (c == '\'' || c == '"' || c == '`') {
             return skipQuoted(sql, i, len, c);
         }
+        if (c == '$') {
+            int tagEnd = matchDollarTag(sql, i, len);
+            if (tagEnd > 0) {
+                return skipDollarQuoted(sql, i, tagEnd, len);
+            }
+        }
         if (isWordStart(c)) {
             int end = i + 1;
             while (end < len && isWordPart(sql.charAt(end))) {
@@ -573,6 +653,8 @@ final class SqlUtils {
                 i++;
             } else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 i = skipLineComment(sql, i + 2, len);
+            } else if (c == '#') {
+                i = skipLineComment(sql, i + 1, len);
             } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
                 i = skipBlockComment(sql, i + 2, len);
             } else {
@@ -590,11 +672,51 @@ final class SqlUtils {
     }
 
     private static int skipBlockComment(String sql, int i, int len) {
+        int depth = 1;
         while (i + 1 < len) {
+            if (sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                depth++;
+                i += 2;
+                continue;
+            }
             if (sql.charAt(i) == '*' && sql.charAt(i + 1) == '/') {
-                return i + 2;
+                depth--;
+                i += 2;
+                if (depth == 0) {
+                    return i;
+                }
+                continue;
             }
             i++;
+        }
+        return len;
+    }
+
+    private static int matchDollarTag(String sql, int start, int len) {
+        if (start >= len || sql.charAt(start) != '$') {
+            return 0;
+        }
+        if (start + 1 < len && sql.charAt(start + 1) == '$') {
+            return start + 2;
+        }
+        if (start + 1 >= len || !isWordStart(sql.charAt(start + 1))) {
+            return 0;
+        }
+        int i = start + 2;
+        while (i < len && isWordPart(sql.charAt(i))) {
+            i++;
+        }
+        if (i < len && sql.charAt(i) == '$') {
+            return i + 1;
+        }
+        return 0;
+    }
+
+    private static int skipDollarQuoted(String sql, int start, int tagEnd, int len) {
+        String tag = sql.substring(start, tagEnd);
+        int idx = sql.indexOf(tag, tagEnd);
+        if (idx >= 0) {
+            return idx + tag.length();
         }
         return len;
     }

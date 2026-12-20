@@ -6,7 +6,10 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverPropertyInfo;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
@@ -31,9 +34,20 @@ final class CoordinatorConfig {
     static final int DEFAULT_SOCKET_TIMEOUT_MS = 0;
     static final int DEFAULT_SESSION_TIMEOUT_SECONDS = 60;
 
+    static final class Endpoint {
+        final String host;
+        final int port;
+
+        Endpoint(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+    }
+
     private final String scheme;
     private final String host;
     private final int port;
+    private final List<Endpoint> endpoints;
     private final String database;
     private final String user;
     private final String password;
@@ -51,6 +65,7 @@ final class CoordinatorConfig {
             String scheme,
             String host,
             int port,
+            List<Endpoint> endpoints,
             String database,
             String user,
             String password,
@@ -67,6 +82,7 @@ final class CoordinatorConfig {
         this.scheme = scheme;
         this.host = host;
         this.port = port;
+        this.endpoints = Collections.unmodifiableList(endpoints);
         this.database = database;
         this.user = user;
         this.password = password;
@@ -105,6 +121,10 @@ final class CoordinatorConfig {
                     "Invalid CoordinatorDB JDBC URL (expected jdbc:coordinatordb://host[:port][/database]): " + url
             );
         }
+
+        // Support multi-host cluster URLs: jdbc:coordinatordb://host1:24702,host2:24702/db
+        List<String> extraRawHosts = new ArrayList<>();
+        normalizedUriText = extractExtraHosts(normalizedUriText, extraRawHosts);
 
         URI uri;
         try {
@@ -166,10 +186,17 @@ final class CoordinatorConfig {
             password = propPassword;
         }
 
+        String sslCa = firstPresent(params, "sslCa", "tls_ca", "ssl_ca");
+        if (sslCa != null && sslCa.isBlank()) {
+            sslCa = null;
+        }
+
         boolean ssl = explicitHttps;
         String sslParam = firstPresent(params, "ssl", "tls");
         if (sslParam != null && !sslParam.isBlank()) {
             ssl = parseBoolean(sslParam, "ssl");
+        } else if (sslCa != null) {
+            ssl = true;
         }
         String scheme = ssl ? "https" : "http";
 
@@ -178,6 +205,12 @@ final class CoordinatorConfig {
             port = ssl ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT;
         } else if (port == 0 || port > 65535) {
             throw CoordinatorExceptions.invalidArgument("Port out of range (1..65535): " + port);
+        }
+
+        List<Endpoint> endpoints = new ArrayList<>(1 + extraRawHosts.size());
+        endpoints.add(new Endpoint(host, port));
+        for (String extraRaw : extraRawHosts) {
+            endpoints.add(parseExtraEndpoint(extraRaw, ssl ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT));
         }
 
         String database = DEFAULT_DATABASE;
@@ -202,11 +235,6 @@ final class CoordinatorConfig {
             database = propDb.trim();
         }
 
-        String sslCa = firstPresent(params, "sslCa", "tls_ca", "ssl_ca");
-        if (sslCa != null && sslCa.isBlank()) {
-            sslCa = null;
-        }
-
         boolean sslVerify = true;
         String sslVerifyParam = firstPresent(params, "sslVerify", "ssl_verify");
         if (sslVerifyParam != null && !sslVerifyParam.isBlank()) {
@@ -216,19 +244,19 @@ final class CoordinatorConfig {
         int connectTimeout = DEFAULT_CONNECT_TIMEOUT_MS;
         String ctParam = firstPresent(params, "connectTimeout", "connect_timeout");
         if (ctParam != null && !ctParam.isBlank()) {
-            connectTimeout = parseNonNegativeInt(ctParam, "connectTimeout");
+            connectTimeout = parseDurationMillis(ctParam, "connectTimeout");
         }
 
         int socketTimeout = DEFAULT_SOCKET_TIMEOUT_MS;
         String stParam = firstPresent(params, "socketTimeout", "socket_timeout", "queryTimeout", "query_timeout");
         if (stParam != null && !stParam.isBlank()) {
-            socketTimeout = parseNonNegativeInt(stParam, "socketTimeout");
+            socketTimeout = parseDurationMillis(stParam, "socketTimeout");
         }
 
         int sessionTimeout = DEFAULT_SESSION_TIMEOUT_SECONDS;
         String sessParam = firstPresent(params, "sessionTimeout", "session_timeout");
         if (sessParam != null && !sessParam.isBlank()) {
-            sessionTimeout = parsePositiveInt(sessParam, "sessionTimeout");
+            sessionTimeout = parseSessionTimeoutSeconds(sessParam, "sessionTimeout");
         }
 
         boolean readOnly = false;
@@ -249,6 +277,7 @@ final class CoordinatorConfig {
                 scheme,
                 host,
                 port,
+                endpoints,
                 database,
                 user,
                 password,
@@ -314,6 +343,10 @@ final class CoordinatorConfig {
         return port;
     }
 
+    List<Endpoint> getEndpoints() {
+        return endpoints;
+    }
+
     String getDatabase() {
         return database;
     }
@@ -373,15 +406,23 @@ final class CoordinatorConfig {
     }
 
     URI pingUri() {
-        return URI.create(baseOrigin() + pathPrefix + "/ping");
+        return pingUri(0);
+    }
+
+    URI pingUri(int endpointIndex) {
+        return URI.create(baseOrigin(endpointIndex) + pathPrefix + "/ping");
     }
 
     URI livenessUri() {
-        return URI.create(baseOrigin() + pathPrefix + "/");
+        return livenessUri(0);
+    }
+
+    URI livenessUri(int endpointIndex) {
+        return URI.create(baseOrigin(endpointIndex) + pathPrefix + "/");
     }
 
     URI queryUri(String activeDatabase, String getQuerySql, Map<String, String> queryParams) {
-        return queryUri(activeDatabase, getQuerySql, queryParams, null, 0, false);
+        return queryUri(0, activeDatabase, getQuerySql, queryParams, null, 0, false);
     }
 
     URI queryUri(
@@ -392,8 +433,20 @@ final class CoordinatorConfig {
             int sessionTimeoutSec,
             boolean sessionCheck
     ) {
+        return queryUri(0, activeDatabase, getQuerySql, queryParams, sessionId, sessionTimeoutSec, sessionCheck);
+    }
+
+    URI queryUri(
+            int endpointIndex,
+            String activeDatabase,
+            String getQuerySql,
+            Map<String, String> queryParams,
+            String sessionId,
+            int sessionTimeoutSec,
+            boolean sessionCheck
+    ) {
         StringBuilder sb = new StringBuilder();
-        sb.append(baseOrigin()).append(pathPrefix).append("/");
+        sb.append(baseOrigin(endpointIndex)).append(pathPrefix).append("/");
         boolean first = true;
         if (activeDatabase != null && !activeDatabase.isEmpty()) {
             sb.append("?database=").append(encodeFormValue(activeDatabase));
@@ -427,12 +480,92 @@ final class CoordinatorConfig {
     }
 
     URI closeSessionUri(String sessionId) {
-        return URI.create(baseOrigin() + pathPrefix + "/?session_id="
+        return closeSessionUri(0, sessionId);
+    }
+
+    URI closeSessionUri(int endpointIndex, String sessionId) {
+        return URI.create(baseOrigin(endpointIndex) + pathPrefix + "/?session_id="
                 + encodeFormValue(sessionId) + "&session_close=1");
     }
 
-    private String baseOrigin() {
-        return scheme + "://" + formatHostForUri(host) + ":" + port;
+    private String baseOrigin(int endpointIndex) {
+        Endpoint ep = endpoints.get(Math.floorMod(endpointIndex, endpoints.size()));
+        return scheme + "://" + formatHostForUri(ep.host) + ":" + ep.port;
+    }
+
+    private static String extractExtraHosts(String uriText, List<String> extraOut) throws SQLException {
+        int sep = uriText.indexOf("://");
+        if (sep < 0) {
+            return uriText;
+        }
+        int authStart = sep + 3;
+        int authEnd = uriText.length();
+        for (int i = authStart; i < uriText.length(); i++) {
+            char c = uriText.charAt(i);
+            if (c == '/' || c == '?' || c == '#') {
+                authEnd = i;
+                break;
+            }
+        }
+        String authority = uriText.substring(authStart, authEnd);
+        int at = authority.lastIndexOf('@');
+        String userPart = at >= 0 ? authority.substring(0, at + 1) : "";
+        String hostPart = at >= 0 ? authority.substring(at + 1) : authority;
+        if (hostPart.indexOf(',') < 0) {
+            return uriText;
+        }
+        List<String> hosts = splitHostList(hostPart);
+        if (hosts.size() < 2) {
+            return uriText;
+        }
+        for (String h : hosts) {
+            if (h.isEmpty()) {
+                throw CoordinatorExceptions.invalidArgument("Empty host in multi-host JDBC URL: " + uriText);
+            }
+        }
+        for (int i = 1; i < hosts.size(); i++) {
+            extraOut.add(hosts.get(i));
+        }
+        return uriText.substring(0, authStart) + userPart + hosts.get(0) + uriText.substring(authEnd);
+    }
+
+    private static List<String> splitHostList(String hostPart) {
+        List<String> out = new ArrayList<>();
+        boolean inBrackets = false;
+        int start = 0;
+        for (int i = 0; i < hostPart.length(); i++) {
+            char c = hostPart.charAt(i);
+            if (c == '[') {
+                inBrackets = true;
+            } else if (c == ']') {
+                inBrackets = false;
+            } else if (c == ',' && !inBrackets) {
+                out.add(hostPart.substring(start, i).trim());
+                start = i + 1;
+            }
+        }
+        out.add(hostPart.substring(start).trim());
+        return out;
+    }
+
+    private static Endpoint parseExtraEndpoint(String raw, int defaultPort) throws SQLException {
+        URI tmp;
+        try {
+            tmp = URI.create("http://" + raw);
+        } catch (IllegalArgumentException e) {
+            throw CoordinatorExceptions.invalidArgument("Invalid cluster host: " + raw);
+        }
+        String h = tmp.getHost();
+        if (h == null || h.isBlank()) {
+            throw CoordinatorExceptions.invalidArgument("Missing host in cluster address: " + raw);
+        }
+        int p = tmp.getPort();
+        if (p < 0) {
+            p = defaultPort;
+        } else if (p == 0 || p > 65535) {
+            throw CoordinatorExceptions.invalidArgument("Port out of range (1..65535): " + p);
+        }
+        return new Endpoint(h, p);
     }
 
     private static String formatHostForUri(String host) {
@@ -467,13 +600,45 @@ final class CoordinatorConfig {
 
     private static boolean parseBoolean(String value, String name) throws SQLException {
         String lower = value.trim().toLowerCase(Locale.ROOT);
-        if ("true".equals(lower) || "1".equals(lower) || "yes".equals(lower)) {
+        if ("true".equals(lower) || "1".equals(lower) || "yes".equals(lower) || "on".equals(lower)) {
             return true;
         }
-        if ("false".equals(lower) || "0".equals(lower) || "no".equals(lower)) {
+        if ("false".equals(lower) || "0".equals(lower) || "no".equals(lower) || "off".equals(lower)) {
             return false;
         }
         throw CoordinatorExceptions.invalidArgument("Invalid boolean value for '" + name + "': " + value);
+    }
+
+    private static int parseDurationMillis(String value, String name) throws SQLException {
+        String trimmed = value.trim().toLowerCase(Locale.ROOT);
+        if (trimmed.endsWith("ms")) {
+            return parseNonNegativeInt(trimmed.substring(0, trimmed.length() - 2), name);
+        }
+        if (trimmed.endsWith("s") && !trimmed.endsWith("ns") && !trimmed.endsWith("us")) {
+            int secs = parseNonNegativeInt(trimmed.substring(0, trimmed.length() - 1), name);
+            return Math.multiplyExact(secs, 1000);
+        }
+        if (trimmed.endsWith("m")) {
+            int mins = parseNonNegativeInt(trimmed.substring(0, trimmed.length() - 1), name);
+            return Math.multiplyExact(mins, 60_000);
+        }
+        return parseNonNegativeInt(trimmed, name);
+    }
+
+    private static int parseSessionTimeoutSeconds(String value, String name) throws SQLException {
+        String trimmed = value.trim().toLowerCase(Locale.ROOT);
+        if (trimmed.endsWith("s") && !trimmed.endsWith("ms") && !trimmed.endsWith("ns") && !trimmed.endsWith("us")) {
+            return parsePositiveInt(trimmed.substring(0, trimmed.length() - 1), name);
+        }
+        if (trimmed.endsWith("m")) {
+            int mins = parsePositiveInt(trimmed.substring(0, trimmed.length() - 1), name);
+            return Math.multiplyExact(mins, 60);
+        }
+        if (trimmed.endsWith("h")) {
+            int hours = parsePositiveInt(trimmed.substring(0, trimmed.length() - 1), name);
+            return Math.multiplyExact(hours, 3600);
+        }
+        return parsePositiveInt(trimmed, name);
     }
 
     private static int parseNonNegativeInt(String value, String name) throws SQLException {

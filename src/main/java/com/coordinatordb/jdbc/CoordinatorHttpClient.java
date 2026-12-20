@@ -25,7 +25,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
@@ -37,10 +39,15 @@ import javax.net.ssl.X509TrustManager;
 final class CoordinatorHttpClient {
 
     private static final String HEADER_IN_TRANSACTION = "X-CoordinatorDB-In-Transaction";
+    private static final int ERR_NO_METASTORE_QUORUM = 5009;
+    private static final int ERR_NOT_METASTORE_LEADER = 5010;
+    private static final int ERR_SHARD_FAILOVER = 5011;
 
     private final CoordinatorConfig config;
     private final HttpClient httpClient;
     private final String authorizationHeader;
+    private final AtomicInteger activeEndpointIndex = new AtomicInteger(0);
+    private final ConcurrentHashMap<String, Integer> sessionPins = new ConcurrentHashMap<>();
 
     CoordinatorHttpClient(CoordinatorConfig config) throws SQLException {
         this.config = config;
@@ -56,17 +63,28 @@ final class CoordinatorHttpClient {
         int timeoutMs = timeoutSeconds > 0
                 ? timeoutSeconds * 1000
                 : Math.max(config.getConnectTimeoutMillis(), 5_000);
-        try {
-            URI uri = config.hasCredentials() ? config.livenessUri() : config.pingUri();
-            HttpRequest.Builder req = baseRequest(uri, timeoutMs).GET();
-            HttpResponse<String> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            return resp.statusCode() == 200;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        } catch (Exception e) {
-            return false;
+        int count = config.getEndpoints().size();
+        int start = Math.floorMod(activeEndpointIndex.get(), count);
+        for (int offset = 0; offset < count; offset++) {
+            int idx = (start + offset) % count;
+            try {
+                URI uri = config.hasCredentials() ? config.livenessUri(idx) : config.pingUri(idx);
+                HttpRequest.Builder req = baseRequest(uri, timeoutMs).GET();
+                HttpResponse<String> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() == 200) {
+                    if (idx != start) {
+                        activeEndpointIndex.set(idx);
+                    }
+                    return true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (Exception ignored) {
+                // Try next endpoint on cluster failover.
+            }
         }
+        return false;
     }
 
     /**
@@ -105,6 +123,70 @@ final class CoordinatorHttpClient {
             CompletableFuture<?>[] activeFutureHolder,
             Boolean[] inTransactionSink
     ) throws SQLException {
+        String sessionId = session != null ? session.sessionId : null;
+        int count = config.getEndpoints().size();
+
+        if (sessionId != null && !sessionId.isEmpty()) {
+            Integer pinned = sessionPins.get(sessionId);
+            if (pinned != null) {
+                return executeOnEndpoint(pinned, database, sql, queryParams, session, useGetReadOnly, timeoutMillis, activeFutureHolder, inTransactionSink);
+            }
+            int start = Math.floorMod(activeEndpointIndex.get(), count);
+            SQLException lastErr = null;
+            for (int offset = 0; offset < count; offset++) {
+                int idx = (start + offset) % count;
+                try {
+                    HttpQueryResponse resp = executeOnEndpoint(idx, database, sql, queryParams, session, useGetReadOnly, timeoutMillis, activeFutureHolder, inTransactionSink);
+                    sessionPins.put(sessionId, idx);
+                    if (idx != start) {
+                        activeEndpointIndex.set(idx);
+                    }
+                    return resp;
+                } catch (SQLException e) {
+                    if (inTransactionSink != null && inTransactionSink.length > 0 && inTransactionSink[0] != null) {
+                        sessionPins.put(sessionId, idx);
+                        throw e;
+                    }
+                    lastErr = e;
+                    if (session.sessionCheck || offset + 1 >= count || !shouldFailover(e, false)) {
+                        throw e;
+                    }
+                }
+            }
+            throw lastErr;
+        }
+
+        int start = Math.floorMod(activeEndpointIndex.get(), count);
+        SQLException lastErr = null;
+        for (int offset = 0; offset < count; offset++) {
+            int idx = (start + offset) % count;
+            try {
+                HttpQueryResponse resp = executeOnEndpoint(idx, database, sql, queryParams, null, useGetReadOnly, timeoutMillis, activeFutureHolder, inTransactionSink);
+                if (idx != start) {
+                    activeEndpointIndex.set(idx);
+                }
+                return resp;
+            } catch (SQLException e) {
+                lastErr = e;
+                if (offset + 1 >= count || !shouldFailover(e, useGetReadOnly)) {
+                    throw e;
+                }
+            }
+        }
+        throw lastErr;
+    }
+
+    private HttpQueryResponse executeOnEndpoint(
+            int endpointIndex,
+            String database,
+            String sql,
+            Map<String, String> queryParams,
+            SessionOptions session,
+            boolean useGetReadOnly,
+            int timeoutMillis,
+            CompletableFuture<?>[] activeFutureHolder,
+            Boolean[] inTransactionSink
+    ) throws SQLException {
         int effectiveTimeout = timeoutMillis > 0 ? timeoutMillis : config.getSocketTimeoutMillis();
         String sessionId = session != null ? session.sessionId : null;
         int sessionTimeout = session != null ? session.timeoutSeconds : 0;
@@ -113,10 +195,10 @@ final class CoordinatorHttpClient {
         URI uri;
         HttpRequest.Builder builder;
         if (useGetReadOnly) {
-            uri = config.queryUri(database, sql, queryParams, sessionId, sessionTimeout, sessionCheck);
+            uri = config.queryUri(endpointIndex, database, sql, queryParams, sessionId, sessionTimeout, sessionCheck);
             builder = baseRequest(uri, effectiveTimeout).GET();
         } else {
-            uri = config.queryUri(database, null, queryParams, sessionId, sessionTimeout, sessionCheck);
+            uri = config.queryUri(endpointIndex, database, null, queryParams, sessionId, sessionTimeout, sessionCheck);
             builder = baseRequest(uri, effectiveTimeout)
                     .header("Content-Type", "text/plain; charset=utf-8")
                     .POST(HttpRequest.BodyPublishers.ofString(sql, StandardCharsets.UTF_8));
@@ -144,8 +226,9 @@ final class CoordinatorHttpClient {
             if (cause instanceof HttpTimeoutException) {
                 throw CoordinatorExceptions.timeout("Query timed out after " + effectiveTimeout + " ms", cause);
             }
+            CoordinatorConfig.Endpoint ep = config.getEndpoints().get(endpointIndex);
             throw CoordinatorExceptions.connectionFailed(
-                    "Failed to execute HTTP request against " + config.getHost() + ":" + config.getPort() + ": " + cause.getMessage(),
+                    "Failed to execute HTTP request against " + ep.host + ":" + ep.port + ": " + cause.getMessage(),
                     cause
             );
         } finally {
@@ -176,6 +259,18 @@ final class CoordinatorHttpClient {
         throw CoordinatorExceptions.fromHttpError(status, errorBody);
     }
 
+    private static boolean shouldFailover(SQLException e, boolean isReadOnly) {
+        int code = e.getErrorCode();
+        if (code == ERR_NOT_METASTORE_LEADER || code == ERR_NO_METASTORE_QUORUM || code == ERR_SHARD_FAILOVER) {
+            return true;
+        }
+        String state = e.getSQLState();
+        if ("08001".equals(state)) {
+            return true;
+        }
+        return isReadOnly && "53300".equals(state);
+    }
+
     /**
      * Best-effort explicit close of a server-side HTTP session via {@code POST /?session_id=...&session_close=1}.
      * Rolls back any uncommitted transaction on the server immediately.
@@ -184,9 +279,11 @@ final class CoordinatorHttpClient {
         if (sessionId == null || sessionId.isEmpty()) {
             return;
         }
+        Integer pinned = sessionPins.remove(sessionId);
+        int idx = pinned != null ? pinned : Math.floorMod(activeEndpointIndex.get(), config.getEndpoints().size());
         int effectiveTimeout = timeoutMillis > 0 ? Math.min(timeoutMillis, 5_000) : 5_000;
         try {
-            URI uri = config.closeSessionUri(sessionId);
+            URI uri = config.closeSessionUri(idx, sessionId);
             HttpRequest request = baseRequest(uri, effectiveTimeout)
                     .POST(HttpRequest.BodyPublishers.noBody())
                     .build();
