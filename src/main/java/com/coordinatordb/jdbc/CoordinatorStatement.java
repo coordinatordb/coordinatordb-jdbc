@@ -80,23 +80,11 @@ class CoordinatorStatement implements Statement {
         String useDb = SqlUtils.parseUseDatabase(sql);
         if (useDb != null) {
             if (connection.isInSession()) {
-                int timeoutMs = queryTimeoutSeconds > 0 ? queryTimeoutSeconds * 1000 : 0;
-                try (CoordinatorHttpClient.HttpQueryResponse resp = connection.executeSql(
-                        "USE " + SqlUtils.quoteIdentifier(useDb),
-                        Collections.emptyMap(),
-                        timeoutMs,
-                        activeRequest
-                )) {
-                    if (resp.body != null) {
-                        resp.body.readAllBytes();
-                    }
-                } catch (java.io.IOException e) {
-                    throw CoordinatorExceptions.connectionFailed("Failed to read USE response: " + e.getMessage(), e);
-                }
+                connection.useDatabaseInSession(useDb);
             } else {
                 verifyDatabaseExists(useDb);
+                connection.setCurrentDatabase(useDb);
             }
-            connection.setCurrentDatabase(useDb);
             currentUpdateCount = 0;
             return false;
         }
@@ -148,7 +136,11 @@ class CoordinatorStatement implements Statement {
         );
         try (CoordinatorResultSet rs = CoordinatorResultSet.fromTsvStream(null, response, 1)) {
             if (rs == null || !rs.next()) {
-                throw new SQLException("Unknown database: " + dbName, "42P01");
+                throw new SQLException(
+                        "Unknown database: " + dbName,
+                        "42P01",
+                        CoordinatorExceptions.CODE_UNKNOWN_DATABASE
+                );
             }
         }
     }

@@ -550,6 +550,10 @@ final class CoordinatorConfig {
                 + encodeFormValue(sessionId) + "&session_close=1");
     }
 
+    String endpointBaseUrl(int endpointIndex) {
+        return baseOrigin(endpointIndex) + pathPrefix;
+    }
+
     private String baseOrigin(int endpointIndex) {
         Endpoint ep = endpoints.get(Math.floorMod(endpointIndex, endpoints.size()));
         return scheme + "://" + formatHostForUri(ep.host) + ":" + ep.port;

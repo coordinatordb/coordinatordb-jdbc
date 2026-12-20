@@ -82,31 +82,80 @@ final class CoordinatorHttpClient {
      * validates authentication via {@code GET /}.
      */
     boolean ping(int timeoutSeconds) {
-        int timeoutMs = timeoutSeconds > 0
-                ? timeoutSeconds * 1000
+        try {
+            return pingWithResult(timeoutSeconds).isOk();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Sends a liveness/ping request ({@code GET /ping}, or {@code GET /} when credentials
+     * are configured) across configured cluster endpoints, returning a {@link PingResult}
+     * for the responding endpoint or throwing {@link SQLException} if all endpoints fail.
+     */
+    PingResult pingWithResult(int timeoutSeconds) throws SQLException {
+        long timeoutMsLong = timeoutSeconds > 0
+                ? Math.min((long) timeoutSeconds * 1000L, Integer.MAX_VALUE)
                 : Math.max(config.getConnectTimeoutMillis(), 5_000);
+        int timeoutMs = (int) timeoutMsLong;
         int count = config.getEndpoints().size();
         int start = Math.floorMod(activeEndpointIndex.get(), count);
+        SQLException lastErr = null;
         for (int offset = 0; offset < count; offset++) {
             int idx = (start + offset) % count;
+            URI uri = config.hasCredentials() ? config.livenessUri(idx) : config.pingUri(idx);
+            HttpRequest request = baseRequest(uri, timeoutMs).GET().build();
+            long startNanos = System.nanoTime();
             try {
-                URI uri = config.hasCredentials() ? config.livenessUri(idx) : config.pingUri(idx);
-                HttpRequest.Builder req = baseRequest(uri, timeoutMs).GET();
-                HttpResponse<String> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-                if (resp.statusCode() == 200) {
+                HttpResponse<String> resp = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                Duration latency = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
+                int status = resp.statusCode();
+                if (status == 200) {
                     if (idx != start) {
                         activeEndpointIndex.set(idx);
                     }
-                    return true;
+                    String body = resp.body();
+                    String trimmed = body == null ? "" : body.trim();
+                    String message = trimmed.isEmpty() ? "Ok." : trimmed;
+                    return new PingResult(true, message, latency, config.endpointBaseUrl(idx));
                 }
+                lastErr = CoordinatorExceptions.fromHttpError(status, resp.body());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return false;
-            } catch (Exception ignored) {
-                // Try next endpoint on cluster failover.
+                throw new SQLException("Ping interrupted", "57014", e);
+            } catch (HttpConnectTimeoutException e) {
+                CoordinatorConfig.Endpoint ep = config.getEndpoints().get(idx);
+                lastErr = CoordinatorExceptions.connectionFailed(
+                        "Connect timeout to " + ep.host + ":" + ep.port + ": " + e.getMessage(),
+                        e
+                );
+            } catch (HttpTimeoutException e) {
+                lastErr = CoordinatorExceptions.timeout("Ping timed out after " + timeoutMs + " ms", e);
+            } catch (IOException e) {
+                CoordinatorConfig.Endpoint ep = config.getEndpoints().get(idx);
+                if (isPreConnectFailure(e)) {
+                    lastErr = CoordinatorExceptions.connectionFailed(
+                            "Failed to connect to " + ep.host + ":" + ep.port + ": " + e.getMessage(),
+                            e
+                    );
+                } else {
+                    lastErr = CoordinatorExceptions.ioFailed(
+                            "HTTP I/O failure against " + ep.host + ":" + ep.port + ": " + e.getMessage(),
+                            e
+                    );
+                }
+            } catch (Exception e) {
+                CoordinatorConfig.Endpoint ep = config.getEndpoints().get(idx);
+                lastErr = CoordinatorExceptions.ioFailed(
+                        "Ping failed against " + ep.host + ":" + ep.port + ": " + e.getMessage(),
+                        e
+                );
             }
         }
-        return false;
+        throw lastErr != null
+                ? lastErr
+                : CoordinatorExceptions.connectionFailed("Ping failed: no endpoints configured", null);
     }
 
     HttpQueryResponse execute(

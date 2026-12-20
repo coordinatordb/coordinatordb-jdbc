@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * server-side stateful HTTP session ({@code session_id}) with real MVCC Snapshot Isolation
  * transactions and savepoints when {@code setAutoCommit(false)} is called.
  */
-final class CoordinatorConnection implements Connection {
+public final class CoordinatorConnection implements Connection {
 
     private static final int ERROR_CODE_INVALID_ARGUMENT = 1012;
 
@@ -517,6 +517,20 @@ final class CoordinatorConnection implements Connection {
         }
     }
 
+    void useDatabaseInSession(String database) throws SQLException {
+        synchronized (sessionLock) {
+            checkOpen();
+            if (this.activeSessionStream != null) {
+                throw new SQLException(
+                        "Session has an open streaming ResultSet; close it before executing another statement",
+                        "25000"
+                );
+            }
+            executeSessionControlLocked("USE " + SqlUtils.quoteIdentifier(database));
+            this.currentDatabase = database.trim();
+        }
+    }
+
     @Override
     public String getSchema() throws SQLException {
         checkOpen();
@@ -581,6 +595,33 @@ final class CoordinatorConnection implements Connection {
     public int getHoldability() throws SQLException {
         checkOpen();
         return ResultSet.HOLD_CURSORS_OVER_COMMIT;
+    }
+
+    /**
+     * Pings the CoordinatorDB server using the default timeout and returns structured
+     * diagnostics including response message, round-trip latency, and responding endpoint URL.
+     *
+     * @return a {@link PingResult} for the responding server endpoint
+     * @throws SQLException if this connection is closed or all configured endpoints fail
+     */
+    public PingResult ping() throws SQLException {
+        return ping(0);
+    }
+
+    /**
+     * Pings the CoordinatorDB server with an optional per-attempt timeout in seconds and returns
+     * structured diagnostics including response message, round-trip latency, and responding endpoint URL.
+     *
+     * @param timeoutSeconds per-attempt timeout in seconds, or {@code 0} to use the default timeout
+     * @return a {@link PingResult} for the responding server endpoint
+     * @throws SQLException if this connection is closed, {@code timeoutSeconds < 0}, or all endpoints fail
+     */
+    public PingResult ping(int timeoutSeconds) throws SQLException {
+        checkOpen();
+        if (timeoutSeconds < 0) {
+            throw CoordinatorExceptions.invalidArgument("timeoutSeconds must be >= 0");
+        }
+        return httpClient.pingWithResult(timeoutSeconds);
     }
 
     @Override

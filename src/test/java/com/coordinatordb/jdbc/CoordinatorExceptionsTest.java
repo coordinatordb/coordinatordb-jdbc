@@ -24,13 +24,21 @@ class CoordinatorExceptionsTest {
 
     @Test
     void mapsAuthAndTimeoutStatusesToSpecificSubclasses() {
+        SQLException authRequired = CoordinatorExceptions.fromHttpError(
+                401,
+                "CoordinatorDB::Exception [code=5007 name=AUTHENTICATION_REQUIRED]: HTTP access requires Basic authentication"
+        );
+        assertInstanceOf(SQLNonTransientConnectionException.class, authRequired);
+        assertEquals("28000", authRequired.getSQLState());
+        assertEquals(5007, authRequired.getErrorCode());
+
         SQLException auth = CoordinatorExceptions.fromHttpError(
                 401,
-                "CoordinatorDB::Exception [code=1098 name=AUTHENTICATION_FAILED]: HTTP Basic authentication failed"
+                "CoordinatorDB::Exception [code=5008 name=AUTHENTICATION_FAILED]: HTTP Basic authentication failed"
         );
         assertInstanceOf(SQLNonTransientConnectionException.class, auth);
         assertEquals("28000", auth.getSQLState());
-        assertEquals(1098, auth.getErrorCode());
+        assertEquals(5008, auth.getErrorCode());
 
         SQLException timeout = CoordinatorExceptions.fromHttpError(
                 504,
@@ -52,5 +60,40 @@ class CoordinatorExceptionsTest {
         assertInstanceOf(SQLTransientConnectionException.class, raw503);
         assertEquals("53300", raw503.getSQLState());
         assertEquals(0, raw503.getErrorCode());
+    }
+
+    @Test
+    void mapsCanonicalServerErrorCodesToAccurateSqlStates() {
+        assertErrorMapping(400, 1001, "SYNTAX_ERROR", "42601");
+        assertErrorMapping(400, 1002, "UNKNOWN_TABLE", "42P01");
+        assertErrorMapping(400, 1003, "UNKNOWN_COLUMN", "42703");
+        assertErrorMapping(400, 1004, "UNKNOWN_DATABASE", "42P01");
+        assertErrorMapping(400, 1006, "UNKNOWN_VIEW", "42P01");
+        assertErrorMapping(400, 1008, "UNKNOWN_FUNCTION", "42883");
+        assertErrorMapping(400, 1013, "UNSUPPORTED_FEATURE", "0A000");
+        assertErrorMapping(400, 1014, "INVALID_TRANSACTION_STATE", "25000");
+        assertErrorMapping(403, 1017, "READ_ONLY", "42501");
+        assertErrorMapping(400, 1018, "TYPE_MISMATCH", "42804");
+        assertErrorMapping(400, 1047, "ILLEGAL_DIVISION", "22012");
+        assertErrorMapping(403, 1106, "ACCESS_DENIED", "42501");
+        assertErrorMapping(409, 1110, "TRANSACTION_CONFLICT", "40001");
+        assertErrorMapping(400, 1111, "UNKNOWN_SAVEPOINT", "3B001");
+        assertErrorMapping(400, 4004, "CHECK_VIOLATION", "23514");
+        assertErrorMapping(400, 4005, "UNIQUE_VIOLATION", "23505");
+        assertErrorMapping(400, 4006, "FOREIGN_KEY_VIOLATION", "23503");
+        assertErrorMapping(401, 5007, "AUTHENTICATION_REQUIRED", "28000");
+        assertErrorMapping(401, 5008, "AUTHENTICATION_FAILED", "28000");
+        assertErrorMapping(400, 6001, "QUERY_MEMORY_LIMIT_EXCEEDED", "53200");
+        assertErrorMapping(400, 6002, "SERVER_MEMORY_LIMIT_EXCEEDED", "53200");
+        assertErrorMapping(400, 6007, "QUERY_WAS_CANCELLED", "57014");
+    }
+
+    private static void assertErrorMapping(int status, int code, String name, String expectedSqlState) {
+        SQLException ex = CoordinatorExceptions.fromHttpError(
+                status,
+                "CoordinatorDB::Exception [code=" + code + " name=" + name + "]: test"
+        );
+        assertEquals(code, ex.getErrorCode(), name + " vendor code");
+        assertEquals(expectedSqlState, ex.getSQLState(), name + " SQLState");
     }
 }

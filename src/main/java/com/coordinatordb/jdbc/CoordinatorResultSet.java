@@ -36,6 +36,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.Calendar;
@@ -701,7 +702,7 @@ final class CoordinatorResultSet implements ResultSet {
                 return Date.valueOf(parseLocalDate(columnIndex, val));
             case "TIME":
             case "TIME64":
-                return Time.valueOf(parseLocalTime(columnIndex, val));
+                return parseSqlTime(columnIndex, val, null);
             case "DATETIME":
             case "DATETIME64":
                 return parseTimestamp(columnIndex, val, type.getTimezone());
@@ -721,6 +722,9 @@ final class CoordinatorResultSet implements ResultSet {
     public <T> T getObject(int columnIndex, Class<T> type) throws SQLException {
         if (type == null) {
             throw CoordinatorExceptions.invalidArgument("Target type must not be null");
+        }
+        if (type == byte[].class) {
+            return type.cast(rawBytes(columnIndex));
         }
         String val = rawValue(columnIndex);
         if (val == null) {
@@ -756,9 +760,6 @@ final class CoordinatorResultSet implements ResultSet {
         if (type == BigDecimal.class) {
             return type.cast(getBigDecimal(columnIndex));
         }
-        if (type == byte[].class) {
-            return type.cast(val.getBytes(StandardCharsets.UTF_8));
-        }
         if (type == Date.class) {
             return type.cast(Date.valueOf(parseLocalDate(columnIndex, val)));
         }
@@ -766,7 +767,7 @@ final class CoordinatorResultSet implements ResultSet {
             return type.cast(parseLocalDate(columnIndex, val));
         }
         if (type == Time.class) {
-            return type.cast(Time.valueOf(parseLocalTime(columnIndex, val)));
+            return type.cast(parseSqlTime(columnIndex, val, null));
         }
         if (type == LocalTime.class) {
             return type.cast(parseLocalTime(columnIndex, val));
@@ -778,11 +779,18 @@ final class CoordinatorResultSet implements ResultSet {
             return type.cast(parseLocalDateTime(columnIndex, val));
         }
         if (type == Instant.class) {
-            return type.cast(getTimestamp(columnIndex).toInstant());
+            CoordinatorColumnType colType = metaData.getColumnTypeInfo(columnIndex);
+            ZoneId zone = colType.getTimezone() != null ? colType.getTimezone() : ZoneOffset.UTC;
+            return type.cast(parseTimestamp(columnIndex, val, zone).toInstant());
         }
         if (type == OffsetDateTime.class) {
             CoordinatorColumnType colType = metaData.getColumnTypeInfo(columnIndex);
-            ZoneId zone = colType.getTimezone() != null ? colType.getTimezone() : ZoneId.systemDefault();
+            String trimmed = val.trim();
+            if (trimmed.endsWith("Z") || hasNumericOffset(trimmed)) {
+                String iso = trimmed.contains(" ") ? trimmed.replace(' ', 'T') : trimmed;
+                return type.cast(OffsetDateTime.parse(iso));
+            }
+            ZoneId zone = colType.getTimezone() != null ? colType.getTimezone() : ZoneOffset.UTC;
             return type.cast(parseLocalDateTime(columnIndex, val).atZone(zone).toOffsetDateTime());
         }
         if (type == UUID.class) {

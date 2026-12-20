@@ -18,26 +18,39 @@ final class CoordinatorExceptions {
             Pattern.DOTALL
     );
 
-    // Canonical CoordinatorDB numeric error codes (spec/error_codes.json).
+    // Canonical CoordinatorDB numeric error codes (coordinator-types/src/error_code.rs & spec/error_codes.json).
     static final int CODE_SYNTAX_ERROR = 1001;
     static final int CODE_UNKNOWN_TABLE = 1002;
     static final int CODE_UNKNOWN_COLUMN = 1003;
-    static final int CODE_UNKNOWN_FUNCTION = 1004;
-    static final int CODE_UNKNOWN_DATABASE = 1006;
+    static final int CODE_UNKNOWN_DATABASE = 1004;
+    static final int CODE_UNKNOWN_INDEX = 1005;
+    static final int CODE_UNKNOWN_VIEW = 1006;
+    static final int CODE_UNKNOWN_FUNCTION = 1008;
+    static final int CODE_OBJECT_ALREADY_EXISTS = 1010;
+    static final int CODE_AMBIGUOUS_COLUMN = 1011;
+    static final int CODE_INVALID_ARGUMENT = 1012;
+    static final int CODE_UNSUPPORTED_FEATURE = 1013;
     static final int CODE_INVALID_TRANSACTION_STATE = 1014;
     static final int CODE_READ_ONLY = 1017;
-    static final int CODE_ACCESS_DENIED = 1018;
-    static final int CODE_UNSUPPORTED_FEATURE = 1020;
-    static final int CODE_AUTHENTICATION_REQUIRED = 1097;
-    static final int CODE_AUTHENTICATION_FAILED = 1098;
+    static final int CODE_TYPE_MISMATCH = 1018;
+    static final int CODE_ILLEGAL_DIVISION = 1047;
+    static final int CODE_ACCESS_DENIED = 1106;
     static final int CODE_TRANSACTION_CONFLICT = 1110;
+    static final int CODE_UNKNOWN_SAVEPOINT = 1111;
+    static final int CODE_CHECK_VIOLATION = 4004;
+    static final int CODE_UNIQUE_VIOLATION = 4005;
+    static final int CODE_FOREIGN_KEY_VIOLATION = 4006;
+    static final int CODE_AUTHENTICATION_REQUIRED = 5007;
+    static final int CODE_AUTHENTICATION_FAILED = 5008;
     static final int CODE_NO_METASTORE_QUORUM = 5009;
     static final int CODE_NOT_METASTORE_LEADER = 5010;
     static final int CODE_SHARD_FAILOVER_IN_PROGRESS = 5011;
-    static final int CODE_QUERY_WAS_CANCELLED = 6002;
+    static final int CODE_QUERY_MEMORY_LIMIT_EXCEEDED = 6001;
+    static final int CODE_SERVER_MEMORY_LIMIT_EXCEEDED = 6002;
     static final int CODE_TOO_MANY_QUERIES = 6003;
     static final int CODE_TOO_MANY_CONNECTIONS = 6004;
     static final int CODE_TIMEOUT_EXCEEDED = 6005;
+    static final int CODE_QUERY_WAS_CANCELLED = 6007;
 
     private CoordinatorExceptions() {
     }
@@ -97,12 +110,25 @@ final class CoordinatorExceptions {
             case CODE_SYNTAX_ERROR:
                 return "42601";
             case CODE_UNKNOWN_TABLE:
+            case CODE_UNKNOWN_VIEW:
             case CODE_UNKNOWN_DATABASE:
                 return "42P01";
             case CODE_UNKNOWN_COLUMN:
                 return "42703";
+            case CODE_UNKNOWN_INDEX:
+                return "42704";
             case CODE_UNKNOWN_FUNCTION:
                 return "42883";
+            case CODE_OBJECT_ALREADY_EXISTS:
+                return "42P07";
+            case CODE_AMBIGUOUS_COLUMN:
+                return "42702";
+            case CODE_INVALID_ARGUMENT:
+                return "22023";
+            case CODE_TYPE_MISMATCH:
+                return "42804";
+            case CODE_ILLEGAL_DIVISION:
+                return "22012";
             case CODE_AUTHENTICATION_REQUIRED:
             case CODE_AUTHENTICATION_FAILED:
                 return "28000";
@@ -113,6 +139,17 @@ final class CoordinatorExceptions {
                 return "40001";
             case CODE_INVALID_TRANSACTION_STATE:
                 return "25000";
+            case CODE_UNKNOWN_SAVEPOINT:
+                return "3B001";
+            case CODE_CHECK_VIOLATION:
+                return "23514";
+            case CODE_UNIQUE_VIOLATION:
+                return "23505";
+            case CODE_FOREIGN_KEY_VIOLATION:
+                return "23503";
+            case CODE_QUERY_MEMORY_LIMIT_EXCEEDED:
+            case CODE_SERVER_MEMORY_LIMIT_EXCEEDED:
+                return "53200";
             case CODE_TIMEOUT_EXCEEDED:
             case CODE_QUERY_WAS_CANCELLED:
                 return "57014";

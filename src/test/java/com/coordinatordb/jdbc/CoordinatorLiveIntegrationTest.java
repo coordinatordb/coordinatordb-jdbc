@@ -25,6 +25,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.Savepoint;
 import java.sql.Statement;
@@ -32,9 +33,12 @@ import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -576,20 +580,39 @@ class CoordinatorLiveIntegrationTest {
                  Statement stmt = conn.createStatement();
                  ResultSet rs = stmt.executeQuery("SELECT 'ok' AS status")) {
                 assertTrue(conn.isValid(5));
+                PingResult pingRes = conn.unwrap(CoordinatorConnection.class).ping(5);
+                assertTrue(pingRes.isOk());
+                assertEquals("Ok.", pingRes.getMessage());
+                assertTrue(pingRes.getLatencyMillis() >= 0L);
+                assertEquals("http://127.0.0.1:" + httpPort, pingRes.getEndpoint());
                 assertTrue(rs.next());
                 assertEquals("ok", rs.getString(1));
             }
 
-            // Invalid credentials -> 401 / SQLState 28000
+            // Invalid credentials -> 401 / SQLState 28000 / code 5008 (AUTHENTICATION_FAILED)
             Properties badProps = new Properties();
             badProps.setProperty("user", "analyst");
             badProps.setProperty("password", "wrong");
             try (Connection conn = DriverManager.getConnection(url, badProps);
                  Statement stmt = conn.createStatement()) {
                 assertFalse(conn.isValid(5));
+                SQLException pingEx = assertThrows(SQLException.class,
+                        () -> conn.unwrap(CoordinatorConnection.class).ping(5));
+                assertEquals("28000", pingEx.getSQLState());
+                assertEquals(CoordinatorExceptions.CODE_AUTHENTICATION_FAILED, pingEx.getErrorCode());
                 SQLException ex = assertThrows(SQLNonTransientConnectionException.class,
                         () -> stmt.executeQuery("SELECT 1"));
                 assertEquals("28000", ex.getSQLState());
+                assertEquals(CoordinatorExceptions.CODE_AUTHENTICATION_FAILED, ex.getErrorCode());
+            }
+
+            // Missing credentials -> 401 / SQLState 28000 / code 5007 (AUTHENTICATION_REQUIRED)
+            try (Connection conn = DriverManager.getConnection(url);
+                 Statement stmt = conn.createStatement()) {
+                SQLException ex = assertThrows(SQLNonTransientConnectionException.class,
+                        () -> stmt.executeQuery("SELECT 1"));
+                assertEquals("28000", ex.getSQLState());
+                assertEquals(CoordinatorExceptions.CODE_AUTHENTICATION_REQUIRED, ex.getErrorCode());
             }
         } finally {
             if (authProc != null) {
@@ -744,6 +767,693 @@ class CoordinatorLiveIntegrationTest {
         try (Connection reader = DriverManager.getConnection(jdbcBaseUrl + "/default");
              Statement stmt = reader.createStatement()) {
             assertEquals(0L, queryLong(stmt, "SELECT count() FROM " + table));
+        }
+    }
+
+    @Test
+    void pingResultAndClusterFailoverAndIsValid() throws Exception {
+        String liveHostPort = jdbcBaseUrl.substring("jdbc:coordinatordb://".length());
+        String expectedEndpoint = "http://" + liveHostPort;
+
+        // 1. Direct live ping() and ping(5) + isValid(5)
+        try (Connection conn = DriverManager.getConnection(jdbcBaseUrl + "/default")) {
+            assertTrue(conn.isValid(5));
+
+            CoordinatorConnection cdbConn = conn.unwrap(CoordinatorConnection.class);
+            PingResult res = cdbConn.ping();
+            assertTrue(res.isOk());
+            assertEquals("Ok.", res.getMessage());
+            assertNotNull(res.getLatency());
+            assertFalse(res.getLatency().isNegative());
+            assertTrue(res.getLatencyMillis() >= 0L);
+            assertEquals(expectedEndpoint, res.getEndpoint());
+
+            PingResult resWithTimeout = cdbConn.ping(5);
+            assertTrue(resWithTimeout.isOk());
+            assertEquals("Ok.", resWithTimeout.getMessage());
+            assertTrue(resWithTimeout.getLatencyMillis() >= 0L);
+            assertEquals(expectedEndpoint, resWithTimeout.getEndpoint());
+        }
+
+        // 2. Multi-endpoint cluster failover: dead first endpoint -> live second endpoint
+        int deadPort = freePort();
+        String clusterUrl = "jdbc:coordinatordb://127.0.0.1:" + deadPort + "," + liveHostPort + "/default?connectTimeout=1000";
+        try (Connection conn = DriverManager.getConnection(clusterUrl)) {
+            PingResult failoverRes = conn.unwrap(CoordinatorConnection.class).ping();
+            assertTrue(failoverRes.isOk());
+            assertEquals("Ok.", failoverRes.getMessage());
+            assertTrue(failoverRes.getLatencyMillis() >= 0L);
+            assertEquals(expectedEndpoint, failoverRes.getEndpoint());
+            assertTrue(conn.isValid(5));
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery("SELECT 123 AS val")) {
+                assertTrue(rs.next());
+                assertEquals(123, rs.getInt("val"));
+            }
+        }
+
+        // Direct query failover on fresh connection without prior ping
+        try (Connection conn = DriverManager.getConnection(clusterUrl);
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT 'survived' AS status")) {
+            assertTrue(rs.next());
+            assertEquals("survived", rs.getString("status"));
+            assertEquals(expectedEndpoint, conn.unwrap(CoordinatorConnection.class).ping(5).getEndpoint());
+        }
+
+        // 3. Unreachable server: isValid(5) returns false without throwing; ping() throws SQLException
+        String deadUrl = "jdbc:coordinatordb://127.0.0.1:" + deadPort + "/default?connectTimeout=1000";
+        try (Connection conn = DriverManager.getConnection(deadUrl)) {
+            assertFalse(conn.isValid(5));
+            assertThrows(SQLException.class, () -> conn.unwrap(CoordinatorConnection.class).ping(5));
+        }
+    }
+
+    @Test
+    void liveErrorCodesReadOnlyAndAccessDeniedVerification() throws Exception {
+        String table = "jdbc_ro_guard_" + System.nanoTime();
+        String conflictTable = "jdbc_conflict_" + System.nanoTime();
+
+        try (Connection conn = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("CREATE TABLE " + table + " (id Int64, name String) ORDER BY id");
+            stmt.executeUpdate("INSERT INTO " + table + " VALUES (1, 'original')");
+
+            // 1. Live engine error codes & SQLStates
+            SQLException syntax = assertThrows(SQLException.class, () -> stmt.executeQuery("SELEC 1"));
+            assertEquals(CoordinatorExceptions.CODE_SYNTAX_ERROR, syntax.getErrorCode());
+            assertEquals("42601", syntax.getSQLState());
+
+            SQLException unknownTbl = assertThrows(SQLException.class, () -> stmt.executeQuery("SELECT * FROM no_such_tbl_999"));
+            assertEquals(CoordinatorExceptions.CODE_UNKNOWN_TABLE, unknownTbl.getErrorCode());
+            assertEquals("42P01", unknownTbl.getSQLState());
+
+            SQLException unknownCol = assertThrows(SQLException.class, () -> stmt.executeQuery("SELECT no_such_col FROM " + table));
+            assertEquals(CoordinatorExceptions.CODE_UNKNOWN_COLUMN, unknownCol.getErrorCode());
+            assertEquals("42703", unknownCol.getSQLState());
+
+            SQLException unknownFunc = assertThrows(SQLException.class, () -> stmt.executeQuery("SELECT no_such_fn_999(1)"));
+            assertEquals(CoordinatorExceptions.CODE_UNKNOWN_FUNCTION, unknownFunc.getErrorCode());
+            assertEquals("42883", unknownFunc.getSQLState());
+
+            SQLException divZero = assertThrows(SQLException.class, () -> stmt.executeQuery("SELECT int_div(1, 0)"));
+            assertEquals(CoordinatorExceptions.CODE_ILLEGAL_DIVISION, divZero.getErrorCode());
+            assertEquals("22012", divZero.getSQLState());
+
+            SQLException useUnknownDb = assertThrows(SQLException.class, () -> stmt.execute("USE no_such_db_999"));
+            assertEquals(CoordinatorExceptions.CODE_UNKNOWN_DATABASE, useUnknownDb.getErrorCode());
+            assertEquals("42P01", useUnknownDb.getSQLState());
+
+            try (Connection badDbConn = DriverManager.getConnection(jdbcBaseUrl + "/no_such_db_999");
+                 Statement badDbStmt = badDbConn.createStatement()) {
+                SQLException unknownDb = assertThrows(SQLException.class, () -> badDbStmt.executeQuery("SELECT 1"));
+                assertEquals(CoordinatorExceptions.CODE_UNKNOWN_DATABASE, unknownDb.getErrorCode());
+                assertEquals("42P01", unknownDb.getSQLState());
+            }
+
+            // 2. ReadOnly via Properties AND via conn.setReadOnly(true) blocks all DDL/DML without mutating data
+            Properties roProps = new Properties();
+            roProps.setProperty("readOnly", "true");
+            try (Connection roConn = DriverManager.getConnection(jdbcBaseUrl + "/default", roProps);
+                 Statement roStmt = roConn.createStatement()) {
+                assertTrue(roConn.isReadOnly());
+                assertEquals(1L, queryLong(roStmt, "SELECT count() FROM " + table));
+                assertReadOnlyBlocked(roStmt, "CREATE TABLE should_not_exist_1 (id Int64) ORDER BY id");
+                assertReadOnlyBlocked(roStmt, "INSERT INTO " + table + " VALUES (2, 'bad')");
+                assertReadOnlyBlocked(roStmt, "UPDATE " + table + " SET name = 'mutated' WHERE id = 1");
+                assertReadOnlyBlocked(roStmt, "DELETE FROM " + table + " WHERE id = 1");
+                assertReadOnlyBlocked(roStmt, "DROP TABLE " + table);
+            }
+
+            try (Connection dynRoConn = DriverManager.getConnection(jdbcBaseUrl + "/default");
+                 Statement dynRoStmt = dynRoConn.createStatement()) {
+                dynRoConn.setReadOnly(true);
+                assertTrue(dynRoConn.isReadOnly());
+                assertEquals(1L, queryLong(dynRoStmt, "SELECT count() FROM " + table));
+                assertReadOnlyBlocked(dynRoStmt, "CREATE TABLE should_not_exist_2 (id Int64) ORDER BY id");
+                assertReadOnlyBlocked(dynRoStmt, "INSERT INTO " + table + " VALUES (3, 'bad')");
+                assertReadOnlyBlocked(dynRoStmt, "UPDATE " + table + " SET name = 'mutated' WHERE id = 1");
+                assertReadOnlyBlocked(dynRoStmt, "DELETE FROM " + table + " WHERE id = 1");
+                assertReadOnlyBlocked(dynRoStmt, "DROP TABLE " + table);
+            }
+
+            // Verify table and row were never mutated
+            try (ResultSet rs = stmt.executeQuery("SELECT id, name FROM " + table)) {
+                assertTrue(rs.next());
+                assertEquals(1L, rs.getLong(1));
+                assertEquals("original", rs.getString(2));
+                assertFalse(rs.next());
+            }
+
+            // 3. TRANSACTION_CONFLICT (1110 / SQLState 40001) on concurrent MVCC updates
+            stmt.executeUpdate("CREATE TABLE " + conflictTable + " (k Int64, v Int64) PRIMARY KEY (k) ORDER BY k");
+            stmt.executeUpdate("INSERT INTO " + conflictTable + " VALUES (1, 10)");
+            try (Connection tx1 = DriverManager.getConnection(jdbcBaseUrl + "/default");
+                 Connection tx2 = DriverManager.getConnection(jdbcBaseUrl + "/default");
+                 Statement s1 = tx1.createStatement();
+                 Statement s2 = tx2.createStatement()) {
+                tx1.setAutoCommit(false);
+                tx2.setAutoCommit(false);
+                s1.executeUpdate("UPDATE " + conflictTable + " SET v = 20 WHERE k = 1");
+                s2.executeUpdate("UPDATE " + conflictTable + " SET v = 30 WHERE k = 1");
+                tx1.commit();
+                SQLException conflict = assertThrows(SQLException.class, tx2::commit);
+                assertEquals(CoordinatorExceptions.CODE_TRANSACTION_CONFLICT, conflict.getErrorCode());
+                assertEquals("40001", conflict.getSQLState());
+            }
+
+            stmt.executeUpdate("DROP TABLE " + table);
+            stmt.executeUpdate("DROP TABLE " + conflictTable);
+        }
+
+        // 4. ACCESS_DENIED (1106 / SQLState 42501) on live auth server with non-admin user
+        if (binaryPath != null) {
+            int tcpPort = freePort();
+            int httpPort = freePort();
+            Path dir = Files.createTempDirectory("cdb-jdbc-acl-");
+            Process proc = null;
+            try {
+                String sha = sha256Hex("pw123");
+                Files.writeString(dir.resolve("users.xml"),
+                        "<coordinator><users>"
+                                + "<user><name>admin</name><password_sha256>" + sha + "</password_sha256><admin>true</admin></user>"
+                                + "<user><name>limited</name><password_sha256>" + sha + "</password_sha256><admin>false</admin></user>"
+                                + "</users></coordinator>\n",
+                        StandardCharsets.UTF_8);
+                Path cfg = dir.resolve("config.xml");
+                Files.writeString(cfg,
+                        "<coordinator><http><enabled>true</enabled><host>127.0.0.1</host><port>" + httpPort + "</port></http></coordinator>\n",
+                        StandardCharsets.UTF_8);
+                proc = new ProcessBuilder(
+                        binaryPath.toString(), "serve",
+                        "--path", dir.toString(),
+                        "--addr", "127.0.0.1:" + tcpPort,
+                        "--config", cfg.toString()
+                ).redirectErrorStream(true).start();
+                waitForPing("127.0.0.1", httpPort);
+
+                String url = "jdbc:coordinatordb://127.0.0.1:" + httpPort + "/default";
+                Properties adminProps = new Properties();
+                adminProps.setProperty("user", "admin");
+                adminProps.setProperty("password", "pw123");
+                try (Connection admin = DriverManager.getConnection(url, adminProps);
+                     Statement s = admin.createStatement()) {
+                    s.executeUpdate("CREATE TABLE restricted_tbl (id Int64) ORDER BY id");
+                }
+
+                Properties limProps = new Properties();
+                limProps.setProperty("user", "limited");
+                limProps.setProperty("password", "pw123");
+                try (Connection lim = DriverManager.getConnection(url, limProps);
+                     Statement s = lim.createStatement()) {
+                    SQLException denied = assertThrows(SQLException.class, () -> s.executeQuery("SELECT * FROM restricted_tbl"));
+                    assertEquals(CoordinatorExceptions.CODE_ACCESS_DENIED, denied.getErrorCode());
+                    assertEquals("42501", denied.getSQLState());
+                }
+            } finally {
+                if (proc != null) {
+                    proc.destroy();
+                    if (!proc.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                        proc.destroyForcibly();
+                    }
+                }
+                deleteQuietly(dir);
+            }
+        }
+    }
+
+    private static void assertReadOnlyBlocked(Statement stmt, String sql) {
+        SQLException ex = assertThrows(SQLException.class, () -> stmt.executeUpdate(sql), "Expected READ_ONLY for: " + sql);
+        assertEquals(CoordinatorExceptions.CODE_READ_ONLY, ex.getErrorCode(), "vendor code for: " + sql);
+        assertEquals("42501", ex.getSQLState(), "SQLState for: " + sql);
+    }
+
+    @Test
+    void comprehensiveTypesAndPreparedStatementBindingsRoundTrip() throws Exception {
+        String table = "jdbc_all_types_" + System.nanoTime();
+        UUID sampleUuid = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
+        BigInteger maxU64 = new BigInteger("18446744073709551615");
+        BigInteger minI128 = new BigInteger("-170141183460469231731687303715884105728");
+        BigInteger maxU128 = new BigInteger("340282366920938463463374607431768211455");
+        BigInteger minI256 = new BigInteger("-57896044618658097711785492504343953926634992332820282019728792003956564819968");
+        BigInteger maxU256 = new BigInteger("115792089237316195423570985008687907853269984665640564039457584007913129639935");
+        BigDecimal dec12Val = new BigDecimal("19.99");
+        BigDecimal dec12Large = new BigDecimal("1234567890.12");
+        BigDecimal dec38Val = new BigDecimal("1234567890123456789012345678.1234567891");
+        String trickyString = "tab\tnewline\ncr\rbs\\quote'lit\\N_Привет_🚀_日本語";
+        LocalDate pre1970 = LocalDate.of(1950, 5, 15);
+        LocalDate post2149 = LocalDate.of(2200, 1, 1);
+        LocalDate regularDate = LocalDate.of(2026, 6, 15);
+        LocalTime timeVal = LocalTime.of(9, 8, 7);
+        LocalTime time64Val = LocalTime.of(14, 25, 36, 123_456_000);
+        LocalDateTime dtLocal = LocalDateTime.of(2026, 3, 20, 11, 22, 33);
+        Instant dt64Instant = Instant.parse("2026-03-20T11:22:33.654321Z");
+        OffsetDateTime dt64Offset = OffsetDateTime.parse("2026-03-20T13:22:33.654321+02:00");
+
+        try (Connection conn = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("CREATE TABLE " + table + " ("
+                    + "id Int32, "
+                    + "b Bool, "
+                    + "i8 Int8, "
+                    + "i16 Int16, "
+                    + "i32 Int32, "
+                    + "i64 Int64, "
+                    + "u8 UInt8, "
+                    + "u16 UInt16, "
+                    + "u32 UInt32, "
+                    + "u64 UInt64, "
+                    + "i128 Int128, "
+                    + "u128 UInt128, "
+                    + "i256 Int256, "
+                    + "u256 UInt256, "
+                    + "f32 Float32, "
+                    + "f64 Float64, "
+                    + "dec12 Decimal(12, 2), "
+                    + "dec38 Decimal(38, 10), "
+                    + "s String, "
+                    + "ns Nullable(String), "
+                    + "fs FixedString(8), "
+                    + "d Date, "
+                    + "d32 Date32, "
+                    + "tm Time, "
+                    + "tm64 Time64(6), "
+                    + "dt DateTime, "
+                    + "dt64 DateTime64(6), "
+                    + "u UUID, "
+                    + "ip4 IPv4, "
+                    + "ip6 IPv6, "
+                    + "en Enum8('active' = 1, 'paused' = 2), "
+                    + "arr Array(String), "
+                    + "mp Map(String, Int64), "
+                    + "tup Tuple(String, Int64), "
+                    + "js JSON"
+                    + ") ORDER BY id");
+
+            String insertSql = "INSERT INTO " + table + " VALUES ("
+                    + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    + "CAST(? AS IPv4), CAST(? AS IPv6), ?, ?, ?, (?, ?), CAST(? AS JSON))";
+
+            try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+                // Row 1: full rich values via PreparedStatement setters + pre-1970 LocalDate + Instant
+                ps.setInt(1, 1);
+                ps.setBoolean(2, true);
+                ps.setByte(3, (byte) -128);
+                ps.setShort(4, (short) -32768);
+                ps.setInt(5, -2147483648);
+                ps.setLong(6, -9223372036854775808L);
+                ps.setShort(7, (short) 255);
+                ps.setInt(8, 65535);
+                ps.setLong(9, 4294967295L);
+                ps.setObject(10, maxU64);
+                ps.setObject(11, minI128);
+                ps.setObject(12, maxU128);
+                ps.setObject(13, minI256);
+                ps.setObject(14, maxU256);
+                ps.setFloat(15, Float.POSITIVE_INFINITY);
+                ps.setDouble(16, Double.NaN);
+                ps.setBigDecimal(17, dec12Val);
+                ps.setBigDecimal(18, dec38Val);
+                ps.setString(19, trickyString);
+                ps.setString(20, "\\N"); // literal \N, NOT NULL!
+                ps.setString(21, "fixed123");
+                ps.setDate(22, Date.valueOf(regularDate));
+                ps.setObject(23, pre1970);
+                ps.setTime(24, Time.valueOf(timeVal));
+                ps.setObject(25, time64Val);
+                ps.setTimestamp(26, Timestamp.valueOf(dtLocal));
+                ps.setObject(27, dt64Instant);
+                ps.setObject(28, sampleUuid);
+                ps.setString(29, "10.20.30.40");
+                ps.setString(30, "2001:db8::1");
+                ps.setString(31, "active");
+                ps.setObject(32, List.of("alpha", "it's", "x\ty"));
+                ps.setObject(33, Map.of("k1", 10L, "k2", 20L));
+                ps.setString(34, "tuple_lbl");
+                ps.setLong(35, 777L);
+                ps.setString(36, "{\"hello\":\"world\",\"count\":3}");
+                ps.executeUpdate();
+
+                // Row 2: NULL Nullable(String), empty String, post-2149 Date32, -Inf Float64, OffsetDateTime, 12-digit exact Decimal
+                ps.setInt(1, 2);
+                ps.setBoolean(2, false);
+                ps.setByte(3, (byte) 127);
+                ps.setShort(4, (short) 32767);
+                ps.setInt(5, 2147483647);
+                ps.setLong(6, 9223372036854775807L);
+                ps.setShort(7, (short) 0);
+                ps.setInt(8, 0);
+                ps.setLong(9, 0L);
+                ps.setObject(10, BigInteger.ZERO);
+                ps.setObject(11, BigInteger.ZERO);
+                ps.setObject(12, BigInteger.ZERO);
+                ps.setObject(13, BigInteger.ZERO);
+                ps.setObject(14, BigInteger.ZERO);
+                ps.setFloat(15, Float.NEGATIVE_INFINITY);
+                ps.setDouble(16, Double.POSITIVE_INFINITY);
+                ps.setBigDecimal(17, dec12Large);
+                ps.setBigDecimal(18, new BigDecimal("0.0000000000"));
+                ps.setString(19, "");
+                ps.setNull(20, Types.VARCHAR);
+                ps.setString(21, "hi");
+                ps.setObject(22, regularDate);
+                ps.setObject(23, post2149);
+                ps.setObject(24, LocalTime.MIDNIGHT);
+                ps.setObject(25, LocalTime.of(23, 59, 59, 999_999_000));
+                ps.setObject(26, dtLocal);
+                ps.setObject(27, dt64Offset);
+                ps.setObject(28, sampleUuid);
+                ps.setString(29, "127.0.0.1");
+                ps.setString(30, "::1");
+                ps.setString(31, "paused");
+                ps.setObject(32, List.of());
+                ps.setObject(33, Map.of());
+                ps.setString(34, "");
+                ps.setLong(35, 0L);
+                ps.setString(36, "{}");
+                ps.executeUpdate();
+
+                // Row 3: empty string in Nullable(String) (wasNull == false!) + -Inf Float64 + pre-1970 java.sql.Date + Timestamp with micros
+                Timestamp dt64Ts = Timestamp.valueOf(LocalDateTime.of(2026, 3, 20, 11, 22, 33, 654_321_000));
+                ps.setInt(1, 3);
+                ps.setBoolean(2, false);
+                ps.setByte(3, (byte) 0);
+                ps.setShort(4, (short) 0);
+                ps.setInt(5, 0);
+                ps.setLong(6, 0L);
+                ps.setShort(7, (short) 1);
+                ps.setInt(8, 1);
+                ps.setLong(9, 1L);
+                ps.setObject(10, BigInteger.ONE);
+                ps.setObject(11, BigInteger.ONE);
+                ps.setObject(12, BigInteger.ONE);
+                ps.setObject(13, BigInteger.ONE);
+                ps.setObject(14, BigInteger.ONE);
+                ps.setFloat(15, 0.25f);
+                ps.setDouble(16, Double.NEGATIVE_INFINITY);
+                ps.setBigDecimal(17, new BigDecimal("0.10"));
+                ps.setBigDecimal(18, new BigDecimal("-0.0000000001"));
+                ps.setString(19, "\\N");
+                ps.setString(20, "");
+                ps.setString(21, "12345678");
+                ps.setDate(22, Date.valueOf(LocalDate.of(1970, 1, 1)));
+                ps.setDate(23, Date.valueOf(pre1970));
+                ps.setObject(24, timeVal);
+                ps.setObject(25, time64Val);
+                ps.setObject(26, dtLocal);
+                ps.setTimestamp(27, dt64Ts);
+                ps.setObject(28, sampleUuid);
+                ps.setString(29, "0.0.0.0");
+                ps.setString(30, "::");
+                ps.setString(31, "active");
+                ps.setObject(32, List.of("only"));
+                ps.setObject(33, Map.of("a", -5L));
+                ps.setString(34, "z");
+                ps.setLong(35, -1L);
+                ps.setString(36, "{\"ok\":true}");
+                ps.executeUpdate();
+            }
+
+            try (ResultSet rs = stmt.executeQuery("SELECT * FROM " + table + " ORDER BY id")) {
+                // Row 1
+                assertTrue(rs.next());
+                assertTrue(rs.getBoolean("b"));
+                assertEquals((byte) -128, rs.getByte("i8"));
+                assertEquals((short) -32768, rs.getShort("i16"));
+                assertEquals(-2147483648, rs.getInt("i32"));
+                assertEquals(-9223372036854775808L, rs.getLong("i64"));
+                assertEquals((short) 255, rs.getShort("u8"));
+                assertEquals(65535, rs.getInt("u16"));
+                assertEquals(4294967295L, rs.getLong("u32"));
+                assertEquals(maxU64, rs.getObject("u64", BigInteger.class));
+                assertEquals(minI128, rs.getObject("i128", BigInteger.class));
+                assertEquals(maxU128, rs.getObject("u128", BigInteger.class));
+                assertEquals(minI256, rs.getObject("i256", BigInteger.class));
+                assertEquals(maxU256, rs.getObject("u256", BigInteger.class));
+                assertEquals(Float.POSITIVE_INFINITY, rs.getFloat("f32"));
+                assertTrue(Double.isNaN(rs.getDouble("f64")));
+                assertEquals(new BigDecimal("19.99"), rs.getBigDecimal("dec12"));
+                assertEquals(2, rs.getBigDecimal("dec12").scale());
+                assertEquals(dec38Val, rs.getBigDecimal("dec38"));
+                assertEquals(10, rs.getBigDecimal("dec38").scale());
+                assertEquals(trickyString, rs.getString("s"));
+                assertEquals("\\N", rs.getString("ns"));
+                assertFalse(rs.wasNull());
+                assertEquals("fixed123", rs.getString("fs"));
+                assertEquals(regularDate, rs.getObject("d", LocalDate.class));
+                assertEquals(pre1970, rs.getObject("d32", LocalDate.class));
+                assertEquals(timeVal, rs.getObject("tm", LocalTime.class));
+                assertEquals(time64Val, rs.getObject("tm64", LocalTime.class));
+                assertEquals(Timestamp.valueOf(dtLocal), rs.getTimestamp("dt"));
+                assertEquals(dtLocal, rs.getObject("dt", LocalDateTime.class));
+                assertEquals(dt64Instant, rs.getObject("dt64", Instant.class));
+                assertTrue(dt64Offset.isEqual(rs.getObject("dt64", OffsetDateTime.class)));
+                assertEquals(LocalDateTime.ofInstant(dt64Instant, ZoneOffset.UTC), rs.getObject("dt64", LocalDateTime.class));
+                assertEquals(sampleUuid, rs.getObject("u", UUID.class));
+                assertEquals("10.20.30.40", rs.getString("ip4"));
+                assertEquals("2001:db8::1", rs.getString("ip6"));
+                assertEquals("active", rs.getString("en"));
+                assertTrue(rs.getString("arr").contains("alpha"));
+                assertTrue(rs.getString("mp").contains("'k1':10"));
+                assertEquals("('tuple_lbl',777)", rs.getString("tup"));
+                assertTrue(rs.getString("js").contains("\"hello\""));
+
+                // Row 2
+                assertTrue(rs.next());
+                assertEquals(Float.NEGATIVE_INFINITY, rs.getFloat("f32"));
+                assertEquals(Double.POSITIVE_INFINITY, rs.getDouble("f64"));
+                assertEquals(dec12Large, rs.getBigDecimal("dec12"));
+                assertEquals(2, rs.getBigDecimal("dec12").scale());
+                assertEquals(new BigDecimal("0.0000000000"), rs.getBigDecimal("dec38"));
+                assertEquals(10, rs.getBigDecimal("dec38").scale());
+                assertEquals("", rs.getString("s"));
+                assertFalse(rs.wasNull());
+                assertNull(rs.getString("ns"));
+                assertTrue(rs.wasNull());
+                assertEquals(8, rs.getBytes("fs").length);
+                assertEquals(post2149, rs.getObject("d32", LocalDate.class));
+                assertEquals(LocalTime.of(23, 59, 59, 999_999_000), rs.getObject("tm64", LocalTime.class));
+                assertEquals(dt64Instant, rs.getObject("dt64", Instant.class));
+                assertTrue(dt64Offset.isEqual(rs.getObject("dt64", OffsetDateTime.class)));
+                assertEquals("paused", rs.getString("en"));
+
+                // Row 3
+                assertTrue(rs.next());
+                assertEquals(Double.NEGATIVE_INFINITY, rs.getDouble("f64"));
+                assertEquals(new BigDecimal("0.10"), rs.getBigDecimal("dec12"));
+                assertEquals(2, rs.getBigDecimal("dec12").scale());
+                assertEquals(new BigDecimal("-0.0000000001"), rs.getBigDecimal("dec38"));
+                assertEquals("\\N", rs.getString("s"));
+                assertFalse(rs.wasNull());
+                assertEquals("", rs.getString("ns"));
+                assertFalse(rs.wasNull());
+                assertEquals(pre1970, rs.getObject("d32", LocalDate.class));
+                assertEquals(Timestamp.valueOf(LocalDateTime.of(2026, 3, 20, 11, 22, 33, 654_321_000)), rs.getTimestamp("dt64"));
+                assertFalse(rs.next());
+            }
+
+            // Verify lossless arbitrary non-UTF-8 binary bytes via getBytes and getObject(..., byte[].class)
+            byte[] rawBin = new byte[]{(byte) 0xFF, 0x00, (byte) 0xFE, 0x0A, 0x09, 0x5C};
+            try (PreparedStatement binPs = conn.prepareStatement("SELECT ? AS bin_col")) {
+                binPs.setBytes(1, rawBin);
+                try (ResultSet binRs = binPs.executeQuery()) {
+                    assertTrue(binRs.next());
+                    assertArrayEquals(rawBin, binRs.getBytes("bin_col"));
+                    assertArrayEquals(rawBin, binRs.getObject("bin_col", byte[].class));
+                }
+            }
+
+            // DatabaseMetaData.getColumns precision/scale/nullability verification on this table
+            DatabaseMetaData md = conn.getMetaData();
+            assertEquals("CoordinatorDB", md.getDatabaseProductName());
+            assertFalse(md.getDatabaseProductVersion().isBlank());
+            try (ResultSet cats = md.getCatalogs()) {
+                assertEquals("TABLE_CAT", cats.getMetaData().getColumnLabel(1));
+                assertFalse(cats.next());
+            }
+            Set<String> tableTypes = new HashSet<>();
+            try (ResultSet tt = md.getTableTypes()) {
+                while (tt.next()) {
+                    tableTypes.add(tt.getString("TABLE_TYPE"));
+                }
+            }
+            assertTrue(tableTypes.contains("TABLE"));
+            assertTrue(tableTypes.contains("VIEW"));
+            assertTrue(tableTypes.contains("SYSTEM TABLE"));
+
+            Map<String, Integer> decDigits = new HashMap<>();
+            Map<String, Integer> nullableMap = new HashMap<>();
+            Map<String, Integer> dataTypeMap = new HashMap<>();
+            try (ResultSet cols = md.getColumns(null, "default", table, "%")) {
+                while (cols.next()) {
+                    String colName = cols.getString("COLUMN_NAME");
+                    decDigits.put(colName, cols.getInt("DECIMAL_DIGITS"));
+                    nullableMap.put(colName, cols.getInt("NULLABLE"));
+                    dataTypeMap.put(colName, cols.getInt("DATA_TYPE"));
+                }
+            }
+            assertEquals(2, decDigits.get("dec12"));
+            assertEquals(10, decDigits.get("dec38"));
+            assertEquals(6, decDigits.get("dt64"));
+            assertEquals(6, decDigits.get("tm64"));
+            assertEquals(DatabaseMetaData.columnNullable, nullableMap.get("ns"));
+            assertEquals(DatabaseMetaData.columnNoNulls, nullableMap.get("s"));
+            assertEquals(Types.DECIMAL, dataTypeMap.get("dec12"));
+            assertEquals(Types.DECIMAL, dataTypeMap.get("dec38"));
+            assertEquals(Types.VARCHAR, dataTypeMap.get("ns"));
+            assertEquals(Types.CHAR, dataTypeMap.get("fs"));
+            assertEquals(Types.DATE, dataTypeMap.get("d32"));
+            assertEquals(Types.TIME, dataTypeMap.get("tm64"));
+
+            stmt.executeUpdate("DROP TABLE " + table);
+        }
+    }
+
+    @Test
+    void largeCoalescedBatchInsertAndEarlyClosedStreamingResultSet() throws Exception {
+        String table = "jdbc_large_batch_" + System.nanoTime();
+        int totalRows = 5_600; // crosses 5,000-row batch chunk boundary
+
+        try (Connection conn = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("CREATE TABLE " + table + " ("
+                    + "id Int64, note Nullable(String), amount Decimal(12, 2)"
+                    + ") ORDER BY id");
+
+            try (PreparedStatement ps = conn.prepareStatement("INSERT INTO " + table + " VALUES (?, ?, ?)")) {
+                for (int i = 1; i <= totalRows; i++) {
+                    ps.setLong(1, i);
+                    if (i % 100 == 0) {
+                        ps.setNull(2, Types.VARCHAR);
+                    } else if (i % 7 == 0) {
+                        ps.setString(2, "row'" + i + "\nline2\\N");
+                    } else {
+                        ps.setString(2, "item_" + i);
+                    }
+                    ps.setBigDecimal(3, new BigDecimal(i + ".99"));
+                    ps.addBatch();
+                }
+                int[] counts = ps.executeBatch();
+                assertEquals(totalRows, counts.length);
+                for (int c : counts) {
+                    assertEquals(Statement.SUCCESS_NO_INFO, c);
+                }
+            }
+
+            assertEquals(totalRows, queryLong(stmt, "SELECT count() FROM " + table));
+
+            // Spot-check across chunk boundary (1, 5000, 5001, 5600)
+            try (ResultSet rs = stmt.executeQuery(
+                    "SELECT id, note, amount FROM " + table + " WHERE id IN (1, 7, 5000, 5001, 5600) ORDER BY id")) {
+                assertTrue(rs.next());
+                assertEquals(1L, rs.getLong(1));
+                assertEquals("item_1", rs.getString(2));
+                assertEquals(new BigDecimal("1.99"), rs.getBigDecimal(3));
+
+                assertTrue(rs.next());
+                assertEquals(7L, rs.getLong(1));
+                assertEquals("row'7\nline2\\N", rs.getString(2));
+                assertEquals(new BigDecimal("7.99"), rs.getBigDecimal(3));
+
+                assertTrue(rs.next());
+                assertEquals(5000L, rs.getLong(1));
+                assertNull(rs.getString(2));
+                assertTrue(rs.wasNull());
+                assertEquals(new BigDecimal("5000.99"), rs.getBigDecimal(3));
+
+                assertTrue(rs.next());
+                assertEquals(5001L, rs.getLong(1));
+                assertEquals("item_5001", rs.getString(2));
+                assertEquals(new BigDecimal("5001.99"), rs.getBigDecimal(3));
+
+                assertTrue(rs.next());
+                assertEquals(5600L, rs.getLong(1));
+                assertNull(rs.getString(2));
+                assertTrue(rs.wasNull());
+                assertEquals(new BigDecimal("5600.99"), rs.getBigDecimal(3));
+
+                assertFalse(rs.next());
+            }
+
+            // Large streaming ResultSet (>= 20,000 rows): read 100 rows and close early, then reuse connection
+            try (Statement streamStmt = conn.createStatement();
+                 ResultSet rs = streamStmt.executeQuery(
+                         "SELECT number, concat('payload_row_data_', to_string(number)) AS txt FROM numbers(25000)")) {
+                int read = 0;
+                while (read < 100 && rs.next()) {
+                    assertEquals(read, rs.getLong(1));
+                    assertEquals("payload_row_data_" + read, rs.getString(2));
+                    read++;
+                }
+                assertEquals(100, read);
+            }
+
+            // Connection keep-alive must remain clean after early stream abort
+            assertEquals(totalRows, queryLong(stmt, "SELECT count() FROM " + table));
+            try (ResultSet rs = stmt.executeQuery("SELECT 'alive' AS ok")) {
+                assertTrue(rs.next());
+                assertEquals("alive", rs.getString("ok"));
+            }
+
+            // Early stream abort inside a stateful transactional session also leaves session usable
+            conn.setAutoCommit(false);
+            try (Statement txStreamStmt = conn.createStatement();
+                 ResultSet rs = txStreamStmt.executeQuery("SELECT number FROM numbers(25000)")) {
+                for (int i = 0; i < 100; i++) {
+                    assertTrue(rs.next());
+                    assertEquals(i, rs.getLong(1));
+                }
+            }
+            assertEquals(totalRows, queryLong(stmt, "SELECT count() FROM " + table));
+            conn.commit();
+            conn.setAutoCommit(true);
+
+            stmt.executeUpdate("DROP TABLE " + table);
+        }
+    }
+
+    @Test
+    void schemaSwitchingStrictJdbcRulesAndReadOnlySessionUse() throws Exception {
+        String dbName = "jdbc_schema_db_" + System.nanoTime();
+        try (Connection conn = DriverManager.getConnection(jdbcBaseUrl + "/default");
+             Statement stmt = conn.createStatement()) {
+            stmt.executeUpdate("CREATE DATABASE " + dbName);
+
+            // Strict JDBC 4.2 errors on live connection
+            assertEquals("25000", assertThrows(SQLException.class, conn::commit).getSQLState());
+            assertEquals("25000", assertThrows(SQLException.class, conn::rollback).getSQLState());
+            assertEquals("25000", assertThrows(SQLException.class, () -> conn.setSavepoint("sp1")).getSQLState());
+            assertThrows(SQLFeatureNotSupportedException.class,
+                    () -> conn.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE));
+
+            // setSchema / getSchema
+            conn.setSchema(dbName);
+            assertEquals(dbName, conn.getSchema());
+            try (ResultSet rs = stmt.executeQuery("SELECT current_database()")) {
+                assertTrue(rs.next());
+                assertEquals(dbName, rs.getString(1));
+            }
+
+            // USE <db> switches back to default
+            stmt.execute("USE default");
+            assertEquals("default", conn.getSchema());
+
+            // Read-only transactional session: setReadOnly(true) + setAutoCommit(false) + USE <db>
+            conn.setReadOnly(true);
+            conn.setAutoCommit(false);
+            stmt.execute("USE " + dbName);
+            assertEquals(dbName, conn.getSchema());
+            try (ResultSet rs = stmt.executeQuery("SELECT current_database()")) {
+                assertTrue(rs.next());
+                assertEquals(dbName, rs.getString(1));
+            }
+            assertReadOnlyBlocked(stmt, "CREATE TABLE ro_tx_fail (id Int64) ORDER BY id");
+            conn.rollback();
+            conn.setAutoCommit(true);
+            conn.setReadOnly(false);
+
+            stmt.execute("USE default");
+            stmt.executeUpdate("DROP DATABASE " + dbName);
         }
     }
 

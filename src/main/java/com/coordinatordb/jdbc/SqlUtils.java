@@ -41,6 +41,10 @@ final class SqlUtils {
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ISO_LOCAL_DATE;
     private static final DateTimeFormatter TIME_SEC_FMT = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
     private static final DateTimeFormatter TIMESTAMP_SEC_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT);
+    private static final LocalDate MIN_DATE = LocalDate.of(1970, 1, 1);
+    private static final LocalDate MAX_DATE = LocalDate.of(2149, 6, 6);
+    private static final LocalDateTime MIN_DATETIME = LocalDateTime.of(1970, 1, 1, 0, 0, 0);
+    private static final LocalDateTime MAX_DATETIME = LocalDateTime.of(2106, 2, 7, 6, 28, 15);
 
     private static final BigInteger MIN_INT64 = BigInteger.valueOf(Long.MIN_VALUE);
     private static final BigInteger MAX_INT64 = BigInteger.valueOf(Long.MAX_VALUE);
@@ -323,10 +327,10 @@ final class SqlUtils {
             return formatDecimalLiteral((BigDecimal) value);
         }
         if (value instanceof Date) {
-            return "to_date('" + ((Date) value).toLocalDate().format(DATE_FMT) + "')";
+            return formatLocalDate(((Date) value).toLocalDate());
         }
         if (value instanceof LocalDate) {
-            return "to_date('" + ((LocalDate) value).format(DATE_FMT) + "')";
+            return formatLocalDate((LocalDate) value);
         }
         if (value instanceof Time) {
             Time t = (Time) value;
@@ -339,11 +343,16 @@ final class SqlUtils {
         }
         if (value instanceof LocalTime) {
             LocalTime lt = (LocalTime) value;
-            if (lt.getNano() == 0) {
+            int nanos = lt.getNano();
+            if (nanos == 0) {
                 return "CAST('" + lt.format(TIME_SEC_FMT) + "' AS Time)";
             }
-            String frac = formatFractionalNanos(lt.getNano(), 6);
-            return "CAST('" + lt.format(TIME_SEC_FMT) + "." + frac + "' AS Time64(6))";
+            if (nanos % 1_000 == 0) {
+                String frac = formatFractionalNanos(nanos, 6);
+                return "CAST('" + lt.format(TIME_SEC_FMT) + "." + frac + "' AS Time64(6))";
+            }
+            String frac = formatFractionalNanos(nanos, 9);
+            return "CAST('" + lt.format(TIME_SEC_FMT) + "." + frac + "' AS Time64(9))";
         }
         if (value instanceof Timestamp) {
             return formatLocalDateTime(((Timestamp) value).toLocalDateTime());
@@ -402,6 +411,13 @@ final class SqlUtils {
         return "to_uint256('" + s + "')";
     }
 
+    private static String formatLocalDate(LocalDate d) {
+        if (d.isBefore(MIN_DATE) || d.isAfter(MAX_DATE)) {
+            return "to_date32('" + d.format(DATE_FMT) + "')";
+        }
+        return "to_date('" + d.format(DATE_FMT) + "')";
+    }
+
     private static String formatDecimalLiteral(BigDecimal bd) {
         String plain = bd.toPlainString();
         int digits = 0;
@@ -418,7 +434,11 @@ final class SqlUtils {
                 }
             }
         }
-        if (digits <= 15) {
+        // Bare fractional literals in CoordinatorDB SQL are parsed as Float64, which
+        // truncates values like 19.99 -> 19.98 when stored in Decimal columns. Always
+        // preserve exact precision via CAST('...' AS Decimal(p, s)) for fractional values
+        // or integers exceeding 15 digits.
+        if (scale == 0 && digits <= 15) {
             return plain;
         }
         int prec = Math.max(digits, scale + 1);
@@ -572,6 +592,9 @@ final class SqlUtils {
         String base = ldt.format(TIMESTAMP_SEC_FMT);
         int nanos = ldt.getNano();
         if (nanos == 0) {
+            if (ldt.isBefore(MIN_DATETIME) || ldt.isAfter(MAX_DATETIME)) {
+                return "CAST('" + base + "' AS DateTime64(0, 'UTC'))";
+            }
             return "CAST('" + base + "' AS DateTime('UTC'))";
         }
         if (nanos % 1_000 == 0) {
@@ -581,16 +604,7 @@ final class SqlUtils {
     }
 
     private static String formatInstant(Instant instant) {
-        LocalDateTime utc = LocalDateTime.ofInstant(instant, ZoneId.of("UTC"));
-        String base = utc.format(TIMESTAMP_SEC_FMT);
-        int nanos = utc.getNano();
-        if (nanos == 0) {
-            return "CAST('" + base + "' AS DateTime('UTC'))";
-        }
-        if (nanos % 1_000 == 0) {
-            return "CAST('" + base + "." + formatFractionalNanos(nanos, 6) + "' AS DateTime64(6, 'UTC'))";
-        }
-        return "CAST('" + base + "." + formatFractionalNanos(nanos, 9) + "' AS DateTime64(9, 'UTC'))";
+        return formatLocalDateTime(LocalDateTime.ofInstant(instant, ZoneId.of("UTC")));
     }
 
     private static String formatFractionalNanos(int nanos, int digits) {

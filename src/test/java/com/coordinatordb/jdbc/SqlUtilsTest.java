@@ -71,12 +71,20 @@ class SqlUtilsTest {
         assertEquals("NULL", SqlUtils.formatLiteral(null));
         assertEquals("true", SqlUtils.formatLiteral(true));
         assertEquals("42", SqlUtils.formatLiteral(42));
-        assertEquals("123.45", SqlUtils.formatLiteral(new BigDecimal("123.45")));
+        assertEquals("42", SqlUtils.formatLiteral(new BigDecimal("42")));
+        assertEquals("CAST('123.45' AS Decimal(5, 2))", SqlUtils.formatLiteral(new BigDecimal("123.45")));
+        assertEquals("CAST('19.99' AS Decimal(4, 2))", SqlUtils.formatLiteral(new BigDecimal("19.99")));
         assertEquals("CAST('nan' AS Float64)", SqlUtils.formatLiteral(Double.NaN));
         assertEquals("CAST('inf' AS Float64)", SqlUtils.formatLiteral(Double.POSITIVE_INFINITY));
         assertEquals("CAST('-inf' AS Float32)", SqlUtils.formatLiteral(Float.NEGATIVE_INFINITY));
         assertEquals("'it\\'s\\\\a\\nb\\tc'", SqlUtils.formatLiteral("it's\\a\nb\tc"));
         assertEquals("to_date('2026-01-15')", SqlUtils.formatLiteral(Date.valueOf(LocalDate.of(2026, 1, 15))));
+        assertEquals("to_date32('1950-05-15')", SqlUtils.formatLiteral(LocalDate.of(1950, 5, 15)));
+        assertEquals("to_date32('2200-01-01')", SqlUtils.formatLiteral(LocalDate.of(2200, 1, 1)));
+        assertEquals(
+                "CAST('1950-05-15 12:34:56' AS DateTime64(0, 'UTC'))",
+                SqlUtils.formatLiteral(LocalDateTime.of(1950, 5, 15, 12, 34, 56))
+        );
         assertEquals(
                 "CAST('2026-01-15 12:34:56' AS DateTime('UTC'))",
                 SqlUtils.formatLiteral(Timestamp.valueOf(LocalDateTime.of(2026, 1, 15, 12, 34, 56)))

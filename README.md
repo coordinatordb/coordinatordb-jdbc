@@ -117,6 +117,19 @@ try (Connection conn = DriverManager.getConnection(url, "analyst", "secret")) {
 }
 ```
 
+### Health Check (`PingResult`)
+
+Standard JDBC `conn.isValid(5)` returns a `boolean`. To inspect the server reply, round-trip latency, and responding endpoint (useful with multi-node failover), unwrap `CoordinatorConnection` and call `ping()`:
+
+```java
+import com.coordinatordb.jdbc.CoordinatorConnection;
+import com.coordinatordb.jdbc.PingResult;
+
+PingResult ping = conn.unwrap(CoordinatorConnection.class).ping();
+System.out.printf("Connected to %s (%s in %dms)%n",
+    ping.getEndpoint(), ping.getMessage(), ping.getLatencyMillis());
+```
+
 ### DataSource (HikariCP / Spring Boot)
 
 ```java

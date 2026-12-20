@@ -157,7 +157,7 @@ class CoordinatorContractConformanceTest {
             assertEquals(exp, SqlUtils.quoteIdentifier(raw), "quoteIdentifier: " + raw);
         }
 
-        // 11. SQL literal encoding (BigInteger > u64::MAX, BigDecimal > 15 digits, NaN/Inf, hex_decode, Array, Map)
+        // 11. SQL literal encoding (BigInteger > u64::MAX, exact BigDecimal CAST, NaN/Inf, hex_decode, Array, Map)
         for (Object item : (List<Object>) spec.get("sql_literal_encoding")) {
             Map<String, Object> tc = (Map<String, Object>) item;
             String kind = (String) tc.get("kind");
