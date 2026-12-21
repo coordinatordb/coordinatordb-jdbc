@@ -7,7 +7,7 @@
 </p>
 
 <h3 align="center">
-  Official Zero-Dependency JDBC Driver for CoordinatorDB
+  JDBC Driver for CoordinatorDB
 </h3>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Elastic%202.0-0A66C2?style=flat-square" alt="Elastic License 2.0"></a>
 </p>
 
-Official **JDBC 4.2 driver** for **CoordinatorDB** built directly on CoordinatorDB's [HTTP SQL API](https://coordinatordb.com/docs/server/http-api) and JDK 11+ `java.net.http.HttpClient`.
+Zero-dependency **JDBC 4.2 driver** for **CoordinatorDB** built directly on CoordinatorDB's [HTTP SQL API](https://coordinatordb.com/docs/server/http-api) and JDK 11+ `java.net.http.HttpClient`.
 
 Connect **JetBrains DataGrip**, **DBeaver**, **Apache Spark**, **Tableau**, **Metabase**, **Flyway**, **Liquibase**, and any Java / Kotlin / Scala application to CoordinatorDB with a single lightweight JAR.
 
