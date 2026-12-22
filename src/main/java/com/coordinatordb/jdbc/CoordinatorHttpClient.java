@@ -318,7 +318,8 @@ final class CoordinatorHttpClient {
 
         if (status >= 200 && status < 300) {
             boolean hasHeader = contentType.toLowerCase(Locale.ROOT).contains("header=present");
-            return new HttpQueryResponse(status, contentType, hasHeader, inTransaction, body);
+            boolean statefulSession = sessionId != null && !sessionId.isEmpty();
+            return new HttpQueryResponse(status, contentType, hasHeader, inTransaction, statefulSession, body);
         }
 
         String errorBody;
@@ -608,13 +609,26 @@ final class CoordinatorHttpClient {
         final String contentType;
         final boolean hasHeader;
         final Boolean inTransaction;
+        final boolean statefulSession;
         final InputStream body;
 
         HttpQueryResponse(int statusCode, String contentType, boolean hasHeader, Boolean inTransaction, InputStream body) {
+            this(statusCode, contentType, hasHeader, inTransaction, inTransaction != null, body);
+        }
+
+        HttpQueryResponse(
+                int statusCode,
+                String contentType,
+                boolean hasHeader,
+                Boolean inTransaction,
+                boolean statefulSession,
+                InputStream body
+        ) {
             this.statusCode = statusCode;
             this.contentType = contentType;
             this.hasHeader = hasHeader;
             this.inTransaction = inTransaction;
+            this.statefulSession = statefulSession;
             this.body = body;
         }
 

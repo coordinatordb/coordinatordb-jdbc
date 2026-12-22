@@ -53,6 +53,8 @@ import java.util.UUID;
  */
 final class CoordinatorResultSet implements ResultSet {
 
+    private static final int SESSION_CLOSE_DRAIN_BYTES = 4 * 1024 * 1024;
+
     private final Statement statement;
     private final CoordinatorResultSetMetaData metaData;
     private final Map<String, Integer> columnIndexByLowerName;
@@ -61,6 +63,7 @@ final class CoordinatorResultSet implements ResultSet {
     // Streaming source (mutually exclusive with inMemoryRows).
     private final TsvParser.ByteLineReader reader;
     private final AutoCloseable underlyingResource;
+    private final boolean statefulSession;
     private byte[] prefetchedLine;
     private boolean prefetchedChecked = false;
     private final boolean rawLineMode;
@@ -83,6 +86,7 @@ final class CoordinatorResultSet implements ResultSet {
             CoordinatorResultSetMetaData metaData,
             TsvParser.ByteLineReader reader,
             AutoCloseable underlyingResource,
+            boolean statefulSession,
             byte[] prefetchedLine,
             boolean rawLineMode,
             List<String[]> inMemoryRows,
@@ -92,6 +96,7 @@ final class CoordinatorResultSet implements ResultSet {
         this.metaData = metaData;
         this.reader = reader;
         this.underlyingResource = underlyingResource;
+        this.statefulSession = statefulSession;
         this.prefetchedLine = prefetchedLine;
         this.prefetchedChecked = prefetchedLine != null;
         this.rawLineMode = rawLineMode;
@@ -147,7 +152,8 @@ final class CoordinatorResultSet implements ResultSet {
                         new String[]{"result"},
                         new CoordinatorColumnType[]{CoordinatorColumnType.parse("String")}
                 );
-                return new CoordinatorResultSet(statement, meta, reader, response, firstLine, true, null, maxRows);
+                return new CoordinatorResultSet(
+                        statement, meta, reader, response, response.statefulSession, firstLine, true, null, maxRows);
             }
             String[] names = TsvParser.parseHeaderLineBytes(firstLine);
             byte[] typesLine = reader.readLine();
@@ -163,7 +169,8 @@ final class CoordinatorResultSet implements ResultSet {
                 types[i] = CoordinatorColumnType.parse(rawType);
             }
             CoordinatorResultSetMetaData meta = new CoordinatorResultSetMetaData(names, types);
-            return new CoordinatorResultSet(statement, meta, reader, response, null, false, null, maxRows);
+            return new CoordinatorResultSet(
+                    statement, meta, reader, response, response.statefulSession, null, false, null, maxRows);
         } catch (IOException e) {
             closeQuietly(reader);
             closeQuietly(response);
@@ -187,7 +194,7 @@ final class CoordinatorResultSet implements ResultSet {
         }
         CoordinatorResultSetMetaData meta = new CoordinatorResultSetMetaData(columnNames, types);
         List<String[]> safeRows = rows == null ? Collections.emptyList() : rows;
-        return new CoordinatorResultSet(statement, meta, null, null, null, false, safeRows, 0);
+        return new CoordinatorResultSet(statement, meta, null, null, false, null, false, safeRows, 0);
     }
 
     private static Map<String, Integer> buildColumnLookup(String[] names) {
@@ -261,7 +268,15 @@ final class CoordinatorResultSet implements ResultSet {
         closed = true;
         currentRowBytes = null;
         currentRow = null;
-        closeQuietly(reader);
+        if (reader != null && statefulSession) {
+            try {
+                reader.closeWithDrain(SESSION_CLOSE_DRAIN_BYTES);
+            } catch (Exception ignored) {
+                // Best-effort drain/close on stateful session stream.
+            }
+        } else {
+            closeQuietly(reader);
+        }
         closeQuietly(underlyingResource);
         if (statement instanceof CoordinatorStatement) {
             ((CoordinatorStatement) statement).onResultSetClosed(this);

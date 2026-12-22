@@ -98,9 +98,8 @@ final class TsvParser {
             try {
                 if (!eof && maxDrainBytes > 0) {
                     int drained = Math.max(0, limit - pos);
-                    byte[] scratch = new byte[512];
                     while (drained <= maxDrainBytes) {
-                        int n = in.read(scratch, 0, Math.min(scratch.length, maxDrainBytes - drained + 1));
+                        int n = in.read(buf, 0, Math.min(buf.length, maxDrainBytes - drained + 1));
                         if (n < 0) {
                             eof = true;
                             break;
