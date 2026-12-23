@@ -3,8 +3,12 @@ package com.coordinatordb.jdbc;
 import org.junit.jupiter.api.Test;
 
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTimeoutException;
+import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLTransientConnectionException;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -86,6 +90,83 @@ class CoordinatorExceptionsTest {
         assertErrorMapping(400, 6001, "QUERY_MEMORY_LIMIT_EXCEEDED", "53200");
         assertErrorMapping(400, 6002, "SERVER_MEMORY_LIMIT_EXCEEDED", "53200");
         assertErrorMapping(400, 6007, "QUERY_WAS_CANCELLED", "57014");
+        assertErrorMapping(503, 6008, "ASYNC_INSERT_QUEUE_FULL", "53300");
+        assertErrorMapping(504, 6009, "ASYNC_INSERT_TIMEOUT", "57014");
+    }
+
+    @Test
+    void mapsJdbc42SubtypesAndV2ErrorSubtypes() {
+        SQLException txConflict = CoordinatorExceptions.fromHttpError(
+                409,
+                "CoordinatorDB::Exception [code=1110 name=TRANSACTION_CONFLICT]: Write conflict on key 42"
+        );
+        assertInstanceOf(SQLTransactionRollbackException.class, txConflict);
+        assertEquals(ErrorSubtype.TRANSACTION_CONFLICT, CoordinatorException.errorSubtype(txConflict));
+        assertTrue(CoordinatorException.isRetryable(txConflict));
+
+        SQLException unique = CoordinatorExceptions.fromHttpError(
+                400,
+                "CoordinatorDB::Exception [code=4005 name=UNIQUE_VIOLATION]: Duplicate key"
+        );
+        assertInstanceOf(SQLIntegrityConstraintViolationException.class, unique);
+        assertEquals(ErrorSubtype.CONSTRAINT_VIOLATION, CoordinatorException.errorSubtype(unique));
+        assertFalse(CoordinatorException.isRetryable(unique));
+
+        SQLException syntax = CoordinatorExceptions.fromHttpError(
+                400,
+                "CoordinatorDB::Exception [code=1001 name=SYNTAX_ERROR]: Unexpected token"
+        );
+        assertInstanceOf(SQLSyntaxErrorException.class, syntax);
+        assertEquals(ErrorSubtype.SQL, CoordinatorException.errorSubtype(syntax));
+
+        SQLException asyncQueueFull = CoordinatorExceptions.fromHttpError(
+                503,
+                "CoordinatorDB::Exception [code=6008 name=ASYNC_INSERT_QUEUE_FULL]: Async insert queue full"
+        );
+        assertInstanceOf(SQLTransientConnectionException.class, asyncQueueFull);
+        assertEquals(ErrorSubtype.RATE_LIMIT, CoordinatorException.errorSubtype(asyncQueueFull));
+        assertFalse(CoordinatorException.isRetryable(asyncQueueFull));
+
+        SQLException asyncTimeout = CoordinatorExceptions.fromHttpError(
+                504,
+                "CoordinatorDB::Exception [code=6009 name=ASYNC_INSERT_TIMEOUT]: Async insert timed out"
+        );
+        assertInstanceOf(SQLTimeoutException.class, asyncTimeout);
+        assertEquals(ErrorSubtype.RATE_LIMIT, CoordinatorException.errorSubtype(asyncTimeout));
+        assertFalse(CoordinatorException.isRetryable(asyncTimeout));
+
+        SQLException failover = CoordinatorExceptions.fromHttpError(
+                400,
+                "CoordinatorDB::Exception [code=5010 name=NOT_METASTORE_LEADER]: Not leader"
+        );
+        CoordinatorException cdbEx = assertInstanceOf(CoordinatorException.class, failover);
+        assertEquals(ErrorSubtype.CLUSTER_FAILOVER, cdbEx.errorSubtype());
+        assertEquals("NOT_METASTORE_LEADER", cdbEx.getErrorName());
+        assertEquals("Not leader", cdbEx.getServerMessage());
+        assertEquals(400, cdbEx.getHttpStatus());
+        assertTrue(cdbEx.isRetryable());
+
+        // Non-server transport & client subtypes
+        assertEquals(ErrorSubtype.CONNECTION, CoordinatorException.errorSubtype(
+                CoordinatorExceptions.connectionFailed("refused", null)));
+        assertEquals(ErrorSubtype.CONNECTION, CoordinatorException.errorSubtype(
+                CoordinatorExceptions.ioFailed("reset", null)));
+        assertEquals(ErrorSubtype.CONNECTION, CoordinatorException.errorSubtype(
+                CoordinatorExceptions.timeout("read timeout", null)));
+        assertEquals(ErrorSubtype.CLIENT, CoordinatorException.errorSubtype(
+                CoordinatorExceptions.closed("Connection")));
+        assertEquals(ErrorSubtype.CLIENT, CoordinatorException.errorSubtype(
+                CoordinatorExceptions.invalidArgument("bad arg")));
+        SQLFeatureNotSupportedException unsupported = CoordinatorExceptions.unsupported("foo");
+        assertEquals(ErrorSubtype.CLIENT, CoordinatorException.errorSubtype(unsupported));
+
+        // Precedence rules (401/403/409/503 take precedence over lower-priority codes)
+        assertEquals(ErrorSubtype.AUTHENTICATION, ErrorSubtype.classifyServerError(1002, 401));
+        assertEquals(ErrorSubtype.PERMISSION, ErrorSubtype.classifyServerError(1002, 403));
+        assertEquals(ErrorSubtype.TRANSACTION_CONFLICT, ErrorSubtype.classifyServerError(1002, 409));
+        assertEquals(ErrorSubtype.RATE_LIMIT, ErrorSubtype.classifyServerError(2000, 503));
+        assertEquals(ErrorSubtype.COORDINATOR, ErrorSubtype.classifyServerError(0, 502));
+        assertNull(CoordinatorException.errorSubtype(null));
     }
 
     private static void assertErrorMapping(int status, int code, String name, String expectedSqlState) {

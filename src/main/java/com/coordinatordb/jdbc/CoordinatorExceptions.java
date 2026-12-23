@@ -2,8 +2,11 @@ package com.coordinatordb.jdbc;
 
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTimeoutException;
+import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLTransientConnectionException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -34,9 +37,12 @@ final class CoordinatorExceptions {
     static final int CODE_READ_ONLY = 1017;
     static final int CODE_TYPE_MISMATCH = 1018;
     static final int CODE_ILLEGAL_DIVISION = 1047;
+    static final int CODE_TOO_MANY_PARTS = 1091;
     static final int CODE_ACCESS_DENIED = 1106;
+    static final int CODE_CONCURRENT_DDL = 1108;
     static final int CODE_TRANSACTION_CONFLICT = 1110;
     static final int CODE_UNKNOWN_SAVEPOINT = 1111;
+    static final int CODE_CONSTRAINT_VIOLATION = 4000;
     static final int CODE_CHECK_VIOLATION = 4004;
     static final int CODE_UNIQUE_VIOLATION = 4005;
     static final int CODE_FOREIGN_KEY_VIOLATION = 4006;
@@ -51,6 +57,20 @@ final class CoordinatorExceptions {
     static final int CODE_TOO_MANY_CONNECTIONS = 6004;
     static final int CODE_TIMEOUT_EXCEEDED = 6005;
     static final int CODE_QUERY_WAS_CANCELLED = 6007;
+    static final int CODE_ASYNC_INSERT_QUEUE_FULL = 6008;
+    static final int CODE_ASYNC_INSERT_TIMEOUT = 6009;
+
+    interface ErrorMetadata {
+        ErrorSubtype errorSubtype();
+
+        int getHttpStatus();
+
+        String getErrorName();
+
+        String getServerMessage();
+
+        boolean isRetryable();
+    }
 
     private CoordinatorExceptions() {
     }
@@ -58,51 +78,102 @@ final class CoordinatorExceptions {
     static SQLException fromHttpError(int statusCode, String body) {
         String trimmed = body == null ? "" : body.trim();
         int vendorCode = 0;
-        String message = trimmed.isEmpty() ? ("HTTP error " + statusCode) : trimmed;
+        String errorName = "";
+        String serverMessage = trimmed.isEmpty() ? ("HTTP error " + statusCode) : trimmed;
+        String message = serverMessage;
 
         Matcher matcher = ENGINE_ERROR.matcher(trimmed);
         if (matcher.find()) {
             vendorCode = parseIntSafe(matcher.group(1), 0);
+            errorName = matcher.group(2);
+            serverMessage = matcher.group(3).trim();
             message = trimmed;
         }
 
         String sqlState = mapSqlState(statusCode, vendorCode);
-        if (statusCode == 504 || vendorCode == CODE_TIMEOUT_EXCEEDED) {
-            return new SQLTimeoutException(message, sqlState, vendorCode);
+        ErrorSubtype subtype = ErrorSubtype.classifyServerError(vendorCode, statusCode);
+        boolean retryable = isRetryableCode(vendorCode);
+
+        if (statusCode == 401
+                || vendorCode == CODE_AUTHENTICATION_REQUIRED
+                || vendorCode == CODE_AUTHENTICATION_FAILED) {
+            return new CoordinatorNonTransientConnectionException(
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
         }
-        if (statusCode == 503 || vendorCode == CODE_TOO_MANY_QUERIES || vendorCode == CODE_TOO_MANY_CONNECTIONS) {
-            return new SQLTransientConnectionException(message, sqlState, vendorCode);
+        if (statusCode == 409 || vendorCode == CODE_TRANSACTION_CONFLICT) {
+            return new CoordinatorTransactionRollbackException(
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
         }
-        if (statusCode == 401 || vendorCode == CODE_AUTHENTICATION_REQUIRED || vendorCode == CODE_AUTHENTICATION_FAILED) {
-            return new SQLNonTransientConnectionException(message, sqlState, vendorCode);
+        if (vendorCode >= 4000 && vendorCode <= 4999) {
+            return new CoordinatorIntegrityConstraintViolationException(
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
         }
-        return new SQLException(message, sqlState, vendorCode);
+        if (statusCode == 504
+                || vendorCode == CODE_TIMEOUT_EXCEEDED
+                || vendorCode == CODE_ASYNC_INSERT_TIMEOUT) {
+            return new CoordinatorTimeoutException(
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+        }
+        if (statusCode == 503
+                || vendorCode == CODE_TOO_MANY_QUERIES
+                || vendorCode == CODE_TOO_MANY_CONNECTIONS
+                || vendorCode == CODE_ASYNC_INSERT_QUEUE_FULL) {
+            return new CoordinatorTransientConnectionException(
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+        }
+        if (vendorCode == CODE_SYNTAX_ERROR) {
+            return new CoordinatorSyntaxErrorException(
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+        }
+        return new CoordinatorException(
+                message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+    }
+
+    static boolean isRetryableCode(int vendorCode) {
+        switch (vendorCode) {
+            case CODE_TOO_MANY_PARTS:
+            case CODE_CONCURRENT_DDL:
+            case CODE_TRANSACTION_CONFLICT:
+            case CODE_NO_METASTORE_QUORUM:
+            case CODE_NOT_METASTORE_LEADER:
+            case CODE_SHARD_FAILOVER_IN_PROGRESS:
+            case CODE_TOO_MANY_QUERIES:
+            case CODE_TOO_MANY_CONNECTIONS:
+            case CODE_TIMEOUT_EXCEEDED:
+                return true;
+            default:
+                return false;
+        }
     }
 
     /** Pre-connect dial/DNS failure (SQLState 08001) — safe to fail over before bytes were sent. */
     static SQLException connectionFailed(String message, Throwable cause) {
-        return new SQLNonTransientConnectionException(message, "08001", cause);
+        return new CoordinatorNonTransientConnectionException(message, "08001", ErrorSubtype.CONNECTION, cause);
     }
 
     /** Post-connect I/O failure (SQLState 08006) — NOT safe to fail over mutating writes. */
     static SQLException ioFailed(String message, Throwable cause) {
-        return new SQLNonTransientConnectionException(message, "08006", cause);
+        return new CoordinatorNonTransientConnectionException(message, "08006", ErrorSubtype.CONNECTION, cause);
     }
 
     static SQLException timeout(String message, Throwable cause) {
-        return new SQLTimeoutException(message, "57014", cause);
+        return new CoordinatorTimeoutException(message, "57014", ErrorSubtype.CONNECTION, cause);
     }
 
     static SQLException closed(String objectName) {
-        return new SQLException(objectName + " is closed", "08003");
+        String msg = objectName + " is closed";
+        return new CoordinatorException(msg, "08003", 0, 0, "", msg, ErrorSubtype.CLIENT, false);
     }
 
     static SQLException invalidArgument(String message) {
-        return new SQLException(message, "22023");
+        return new CoordinatorException(message, "22023", 0, 0, "", message, ErrorSubtype.CLIENT, false);
     }
 
     static SQLFeatureNotSupportedException unsupported(String feature) {
-        return new SQLFeatureNotSupportedException("Not supported by CoordinatorDB JDBC driver: " + feature, "0A000");
+        return new CoordinatorFeatureNotSupportedException(
+                "Not supported by CoordinatorDB JDBC driver: " + feature,
+                "0A000"
+        );
     }
 
     private static String mapSqlState(int statusCode, int vendorCode) {
@@ -152,9 +223,11 @@ final class CoordinatorExceptions {
                 return "53200";
             case CODE_TIMEOUT_EXCEEDED:
             case CODE_QUERY_WAS_CANCELLED:
+            case CODE_ASYNC_INSERT_TIMEOUT:
                 return "57014";
             case CODE_TOO_MANY_CONNECTIONS:
             case CODE_TOO_MANY_QUERIES:
+            case CODE_ASYNC_INSERT_QUEUE_FULL:
                 return "53300";
             case CODE_UNSUPPORTED_FEATURE:
                 return "0A000";
@@ -191,5 +264,209 @@ final class CoordinatorExceptions {
         } catch (NumberFormatException e) {
             return fallback;
         }
+    }
+
+    private static final class CoordinatorTimeoutException extends SQLTimeoutException implements ErrorMetadata {
+        private static final long serialVersionUID = 1L;
+        private final int httpStatus;
+        private final String errorName;
+        private final String serverMessage;
+        private final ErrorSubtype subtype;
+        private final boolean retryable;
+
+        CoordinatorTimeoutException(
+                String message, String sqlState, int vendorCode,
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+        ) {
+            super(message, sqlState, vendorCode);
+            this.httpStatus = httpStatus;
+            this.errorName = errorName;
+            this.serverMessage = serverMessage;
+            this.subtype = subtype;
+            this.retryable = retryable;
+        }
+
+        CoordinatorTimeoutException(String message, String sqlState, ErrorSubtype subtype, Throwable cause) {
+            super(message, sqlState, cause);
+            this.httpStatus = 0;
+            this.errorName = "";
+            this.serverMessage = message == null ? "" : message;
+            this.subtype = subtype;
+            this.retryable = false;
+        }
+
+        @Override public ErrorSubtype errorSubtype() { return subtype; }
+        @Override public int getHttpStatus() { return httpStatus; }
+        @Override public String getErrorName() { return errorName; }
+        @Override public String getServerMessage() { return serverMessage; }
+        @Override public boolean isRetryable() { return retryable; }
+    }
+
+    private static final class CoordinatorTransientConnectionException
+            extends SQLTransientConnectionException implements ErrorMetadata {
+        private static final long serialVersionUID = 1L;
+        private final int httpStatus;
+        private final String errorName;
+        private final String serverMessage;
+        private final ErrorSubtype subtype;
+        private final boolean retryable;
+
+        CoordinatorTransientConnectionException(
+                String message, String sqlState, int vendorCode,
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+        ) {
+            super(message, sqlState, vendorCode);
+            this.httpStatus = httpStatus;
+            this.errorName = errorName;
+            this.serverMessage = serverMessage;
+            this.subtype = subtype;
+            this.retryable = retryable;
+        }
+
+        @Override public ErrorSubtype errorSubtype() { return subtype; }
+        @Override public int getHttpStatus() { return httpStatus; }
+        @Override public String getErrorName() { return errorName; }
+        @Override public String getServerMessage() { return serverMessage; }
+        @Override public boolean isRetryable() { return retryable; }
+    }
+
+    private static final class CoordinatorNonTransientConnectionException
+            extends SQLNonTransientConnectionException implements ErrorMetadata {
+        private static final long serialVersionUID = 1L;
+        private final int httpStatus;
+        private final String errorName;
+        private final String serverMessage;
+        private final ErrorSubtype subtype;
+        private final boolean retryable;
+
+        CoordinatorNonTransientConnectionException(
+                String message, String sqlState, int vendorCode,
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+        ) {
+            super(message, sqlState, vendorCode);
+            this.httpStatus = httpStatus;
+            this.errorName = errorName;
+            this.serverMessage = serverMessage;
+            this.subtype = subtype;
+            this.retryable = retryable;
+        }
+
+        CoordinatorNonTransientConnectionException(
+                String message, String sqlState, ErrorSubtype subtype, Throwable cause
+        ) {
+            super(message, sqlState, cause);
+            this.httpStatus = 0;
+            this.errorName = "";
+            this.serverMessage = message == null ? "" : message;
+            this.subtype = subtype;
+            this.retryable = false;
+        }
+
+        @Override public ErrorSubtype errorSubtype() { return subtype; }
+        @Override public int getHttpStatus() { return httpStatus; }
+        @Override public String getErrorName() { return errorName; }
+        @Override public String getServerMessage() { return serverMessage; }
+        @Override public boolean isRetryable() { return retryable; }
+    }
+
+    private static final class CoordinatorTransactionRollbackException
+            extends SQLTransactionRollbackException implements ErrorMetadata {
+        private static final long serialVersionUID = 1L;
+        private final int httpStatus;
+        private final String errorName;
+        private final String serverMessage;
+        private final ErrorSubtype subtype;
+        private final boolean retryable;
+
+        CoordinatorTransactionRollbackException(
+                String message, String sqlState, int vendorCode,
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+        ) {
+            super(message, sqlState, vendorCode);
+            this.httpStatus = httpStatus;
+            this.errorName = errorName;
+            this.serverMessage = serverMessage;
+            this.subtype = subtype;
+            this.retryable = retryable;
+        }
+
+        @Override public ErrorSubtype errorSubtype() { return subtype; }
+        @Override public int getHttpStatus() { return httpStatus; }
+        @Override public String getErrorName() { return errorName; }
+        @Override public String getServerMessage() { return serverMessage; }
+        @Override public boolean isRetryable() { return retryable; }
+    }
+
+    private static final class CoordinatorIntegrityConstraintViolationException
+            extends SQLIntegrityConstraintViolationException implements ErrorMetadata {
+        private static final long serialVersionUID = 1L;
+        private final int httpStatus;
+        private final String errorName;
+        private final String serverMessage;
+        private final ErrorSubtype subtype;
+        private final boolean retryable;
+
+        CoordinatorIntegrityConstraintViolationException(
+                String message, String sqlState, int vendorCode,
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+        ) {
+            super(message, sqlState, vendorCode);
+            this.httpStatus = httpStatus;
+            this.errorName = errorName;
+            this.serverMessage = serverMessage;
+            this.subtype = subtype;
+            this.retryable = retryable;
+        }
+
+        @Override public ErrorSubtype errorSubtype() { return subtype; }
+        @Override public int getHttpStatus() { return httpStatus; }
+        @Override public String getErrorName() { return errorName; }
+        @Override public String getServerMessage() { return serverMessage; }
+        @Override public boolean isRetryable() { return retryable; }
+    }
+
+    private static final class CoordinatorSyntaxErrorException
+            extends SQLSyntaxErrorException implements ErrorMetadata {
+        private static final long serialVersionUID = 1L;
+        private final int httpStatus;
+        private final String errorName;
+        private final String serverMessage;
+        private final ErrorSubtype subtype;
+        private final boolean retryable;
+
+        CoordinatorSyntaxErrorException(
+                String message, String sqlState, int vendorCode,
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+        ) {
+            super(message, sqlState, vendorCode);
+            this.httpStatus = httpStatus;
+            this.errorName = errorName;
+            this.serverMessage = serverMessage;
+            this.subtype = subtype;
+            this.retryable = retryable;
+        }
+
+        @Override public ErrorSubtype errorSubtype() { return subtype; }
+        @Override public int getHttpStatus() { return httpStatus; }
+        @Override public String getErrorName() { return errorName; }
+        @Override public String getServerMessage() { return serverMessage; }
+        @Override public boolean isRetryable() { return retryable; }
+    }
+
+    private static final class CoordinatorFeatureNotSupportedException
+            extends SQLFeatureNotSupportedException implements ErrorMetadata {
+        private static final long serialVersionUID = 1L;
+        private final String serverMessage;
+
+        CoordinatorFeatureNotSupportedException(String message, String sqlState) {
+            super(message, sqlState);
+            this.serverMessage = message == null ? "" : message;
+        }
+
+        @Override public ErrorSubtype errorSubtype() { return ErrorSubtype.CLIENT; }
+        @Override public int getHttpStatus() { return 0; }
+        @Override public String getErrorName() { return ""; }
+        @Override public String getServerMessage() { return serverMessage; }
+        @Override public boolean isRetryable() { return false; }
     }
 }

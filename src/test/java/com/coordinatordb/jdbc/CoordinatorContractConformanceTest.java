@@ -87,8 +87,42 @@ class CoordinatorContractConformanceTest {
             int status = ((Number) tc.get("http_status")).intValue();
             String body = (String) tc.get("body");
             int expCode = ((Number) tc.get("expected_code")).intValue();
+            String expName = (String) tc.get("expected_name");
+            String expMessage = (String) tc.get("expected_message");
+            boolean expRetryable = (Boolean) tc.get("expected_retryable");
             SQLException ex = CoordinatorExceptions.fromHttpError(status, body);
             assertEquals(expCode, ex.getErrorCode(), "error code for: " + body);
+            assertEquals(expName, CoordinatorException.errorName(ex), "error name for: " + body);
+            assertEquals(expMessage, CoordinatorException.serverMessage(ex), "error message for: " + body);
+            assertEquals(expRetryable, CoordinatorException.isRetryable(ex), "retryable for: " + body);
+            assertEquals(status, CoordinatorException.httpStatus(ex), "http status for: " + body);
+        }
+
+        // 3b. Typed error subtype classification (v2.0)
+        List<Object> errorSubtypes = (List<Object>) spec.get("error_subtypes");
+        assertNotNull(errorSubtypes, "error_subtypes vectors must be present in conformance.json");
+        assertFalse(errorSubtypes.isEmpty(), "error_subtypes vectors must not be empty");
+        for (Object item : errorSubtypes) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            int status = ((Number) tc.get("http_status")).intValue();
+            String body = (String) tc.get("body");
+            int expCode = ((Number) tc.get("expected_code")).intValue();
+            String expName = (String) tc.get("expected_name");
+            String expSubtype = (String) tc.get("expected_subtype");
+
+            SQLException ex = CoordinatorExceptions.fromHttpError(status, body);
+            assertEquals(expCode, ex.getErrorCode(), "error_subtypes code for: " + body);
+            assertEquals(expName, CoordinatorException.errorName(ex), "error_subtypes name for: " + body);
+            ErrorSubtype subtype = CoordinatorException.errorSubtype(ex);
+            assertNotNull(subtype, "error_subtypes subtype must not be null for: " + body);
+            assertEquals(expSubtype, subtype.id(), "error_subtypes subtype for: " + body);
+            assertEquals(subtype, ErrorSubtype.fromSQLException(ex), "fromSQLException consistency for: " + body);
+            assertEquals(expSubtype, ErrorSubtype.classifyServerError(expCode, status).id(),
+                    "classifyServerError for code=" + expCode + " status=" + status);
+            if (ex instanceof CoordinatorException) {
+                assertEquals(expSubtype, ((CoordinatorException) ex).errorSubtype().id(),
+                        "CoordinatorException.errorSubtype() for: " + body);
+            }
         }
 
         // 4. ColumnType parsing
@@ -253,23 +287,40 @@ class CoordinatorContractConformanceTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void parsesAll145ServerErrorCodesAnd22FormatsFromSpec() throws Exception {
+    void parsesAll147ServerErrorCodesAnd23FormatsFromSpec() throws Exception {
         Map<String, Object> errSpec = (Map<String, Object>) parseJson(loadSpec("error_codes.json"));
         List<Object> codes = (List<Object>) errSpec.get("codes");
-        assertEquals(145, codes.size());
+        assertEquals(147, codes.size());
         for (Object item : codes) {
             Map<String, Object> entry = (Map<String, Object>) item;
             int code = ((Number) entry.get("code")).intValue();
             String name = (String) entry.get("name");
+            int httpStatus = ((Number) entry.get("http_status")).intValue();
+            boolean retryable = (Boolean) entry.get("retryable");
             String body = "CoordinatorDB::Exception [code=" + code + " name=" + name + "]: synthetic error";
-            SQLException ex = CoordinatorExceptions.fromHttpError(400, body);
+            SQLException ex = CoordinatorExceptions.fromHttpError(httpStatus, body);
             assertEquals(code, ex.getErrorCode(), "parsed error code for " + name);
+            assertEquals(name, CoordinatorException.errorName(ex), "parsed error name for " + name);
+            assertEquals("synthetic error", CoordinatorException.serverMessage(ex), "parsed server message for " + name);
+            assertEquals(retryable, CoordinatorException.isRetryable(ex), "retryable flag for " + name);
+            assertEquals(ErrorSubtype.classifyServerError(code, httpStatus), CoordinatorException.errorSubtype(ex),
+                    "error subtype for " + name);
             assertTrue(ex.getMessage().contains(name), "message contains " + name);
         }
 
         Map<String, Object> fmtSpec = (Map<String, Object>) parseJson(loadSpec("formats.json"));
         List<Object> formats = (List<Object>) fmtSpec.get("formats");
-        assertEquals(22, formats.size());
+        assertEquals(23, formats.size());
+        boolean hasChart = false;
+        for (Object item : formats) {
+            Map<String, Object> entry = (Map<String, Object>) item;
+            if ("chart".equals(entry.get("name"))) {
+                hasChart = true;
+                assertEquals(Boolean.FALSE, entry.get("is_input"));
+                assertEquals(Boolean.TRUE, entry.get("is_output"));
+            }
+        }
+        assertTrue(hasChart, "formats.json should include v2.0 chart output format");
     }
 
     @Test
