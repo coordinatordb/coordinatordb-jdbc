@@ -10,6 +10,7 @@ import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTimeoutException;
 import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLTransientConnectionException;
+import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -167,6 +168,30 @@ class CoordinatorExceptionsTest {
         assertEquals(ErrorSubtype.RATE_LIMIT, ErrorSubtype.classifyServerError(2000, 503));
         assertEquals(ErrorSubtype.COORDINATOR, ErrorSubtype.classifyServerError(0, 502));
         assertNull(CoordinatorException.errorSubtype(null));
+    }
+
+    @Test
+    void parsesRetryAfterDeltaSecondsAndHttpDate() {
+        Instant now = Instant.parse("2026-10-21T07:27:00Z");
+        assertEquals(0L, CoordinatorExceptions.parseRetryAfterMillis("0", now));
+        assertEquals(5000L, CoordinatorExceptions.parseRetryAfterMillis("5", now));
+        assertEquals(120000L, CoordinatorExceptions.parseRetryAfterMillis(" 120 ", now));
+        assertNull(CoordinatorExceptions.parseRetryAfterMillis("-1", now));
+        assertNull(CoordinatorExceptions.parseRetryAfterMillis("abc", now));
+        assertNull(CoordinatorExceptions.parseRetryAfterMillis("", now));
+        assertNull(CoordinatorExceptions.parseRetryAfterMillis(null, now));
+
+        // RFC 9110 IMF-fixdate (60 seconds in the future -> 60_000 ms; past -> 0 ms)
+        assertEquals(60_000L, CoordinatorExceptions.parseRetryAfterMillis("Wed, 21 Oct 2026 07:28:00 GMT", now));
+        assertEquals(0L, CoordinatorExceptions.parseRetryAfterMillis("Wed, 21 Oct 2026 07:26:00 GMT", now));
+
+        SQLException ex = CoordinatorExceptions.fromHttpError(
+                503,
+                "CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy",
+                "5"
+        );
+        assertEquals(5000L, CoordinatorException.retryAfterMillis(ex));
+        assertNull(CoordinatorException.retryAfterMillis(null));
     }
 
     private static void assertErrorMapping(int status, int code, String name, String expectedSqlState) {

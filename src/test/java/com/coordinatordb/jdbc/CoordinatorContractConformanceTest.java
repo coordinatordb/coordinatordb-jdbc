@@ -224,6 +224,27 @@ class CoordinatorContractConformanceTest {
                 SQLTransientConnectionException.class,
                 CoordinatorExceptions.fromHttpError(503, "CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy")
         );
+
+        // 13. Retry-After header parsing
+        List<Object> retryAfterVectors = (List<Object>) spec.get("retry_after");
+        assertNotNull(retryAfterVectors, "retry_after vectors must be present in conformance.json");
+        assertFalse(retryAfterVectors.isEmpty(), "retry_after vectors must not be empty");
+        Instant fixedNow = Instant.parse("2026-10-21T07:27:00Z");
+        for (Object item : retryAfterVectors) {
+            Map<String, Object> tc = (Map<String, Object>) item;
+            String header = (String) tc.get("header");
+            Object expObj = tc.get("expected_ms");
+            Long expectedMs = expObj == null ? null : ((Number) expObj).longValue();
+            assertEquals(expectedMs, CoordinatorExceptions.parseRetryAfterMillis(header, fixedNow),
+                    "parseRetryAfterMillis for header: " + header);
+            SQLException ex = CoordinatorExceptions.fromHttpError(
+                    503,
+                    "CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy",
+                    header
+            );
+            assertEquals(expectedMs, CoordinatorException.retryAfterMillis(ex),
+                    "retryAfterMillis metadata for header: " + header);
+        }
     }
 
     @SuppressWarnings("unchecked")

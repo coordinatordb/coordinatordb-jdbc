@@ -8,6 +8,11 @@ import java.sql.SQLSyntaxErrorException;
 import java.sql.SQLTimeoutException;
 import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLTransientConnectionException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -70,12 +75,18 @@ final class CoordinatorExceptions {
         String getServerMessage();
 
         boolean isRetryable();
+
+        Long getRetryAfterMillis();
     }
 
     private CoordinatorExceptions() {
     }
 
     static SQLException fromHttpError(int statusCode, String body) {
+        return fromHttpError(statusCode, body, null);
+    }
+
+    static SQLException fromHttpError(int statusCode, String body, String retryAfterHeader) {
         String trimmed = body == null ? "" : body.trim();
         int vendorCode = 0;
         String errorName = "";
@@ -93,40 +104,85 @@ final class CoordinatorExceptions {
         String sqlState = mapSqlState(statusCode, vendorCode);
         ErrorSubtype subtype = ErrorSubtype.classifyServerError(vendorCode, statusCode);
         boolean retryable = isRetryableCode(vendorCode);
+        Long retryAfterMillis = parseRetryAfterMillis(retryAfterHeader);
 
         if (statusCode == 401
                 || vendorCode == CODE_AUTHENTICATION_REQUIRED
                 || vendorCode == CODE_AUTHENTICATION_FAILED) {
             return new CoordinatorNonTransientConnectionException(
-                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable, retryAfterMillis);
         }
         if (statusCode == 409 || vendorCode == CODE_TRANSACTION_CONFLICT) {
             return new CoordinatorTransactionRollbackException(
-                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable, retryAfterMillis);
         }
         if (vendorCode >= 4000 && vendorCode <= 4999) {
             return new CoordinatorIntegrityConstraintViolationException(
-                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable, retryAfterMillis);
         }
         if (statusCode == 504
                 || vendorCode == CODE_TIMEOUT_EXCEEDED
                 || vendorCode == CODE_ASYNC_INSERT_TIMEOUT) {
             return new CoordinatorTimeoutException(
-                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable, retryAfterMillis);
         }
         if (statusCode == 503
                 || vendorCode == CODE_TOO_MANY_QUERIES
                 || vendorCode == CODE_TOO_MANY_CONNECTIONS
                 || vendorCode == CODE_ASYNC_INSERT_QUEUE_FULL) {
             return new CoordinatorTransientConnectionException(
-                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable, retryAfterMillis);
         }
         if (vendorCode == CODE_SYNTAX_ERROR) {
             return new CoordinatorSyntaxErrorException(
-                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+                    message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable, retryAfterMillis);
         }
         return new CoordinatorException(
-                message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable);
+                message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable, retryAfterMillis);
+    }
+
+    /**
+     * Parses an HTTP {@code Retry-After} header in either RFC 9110 format: non-negative integer
+     * delta-seconds or IMF-fixdate HTTP-date. Returns {@code null} when absent, negative, or unparseable.
+     */
+    static Long parseRetryAfterMillis(String header) {
+        return parseRetryAfterMillis(header, Instant.now());
+    }
+
+    static Long parseRetryAfterMillis(String header, Instant now) {
+        if (header == null) {
+            return null;
+        }
+        String trimmed = header.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        boolean allDigits = true;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c < '0' || c > '9') {
+                allDigits = false;
+                break;
+            }
+        }
+        if (allDigits) {
+            try {
+                long seconds = Long.parseLong(trimmed);
+                if (seconds > Long.MAX_VALUE / 1000L) {
+                    return Long.MAX_VALUE;
+                }
+                return seconds * 1000L;
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        try {
+            Instant target = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+            long deltaMs = Duration.between(now != null ? now : Instant.now(), target).toMillis();
+            return Math.max(0L, deltaMs);
+        } catch (DateTimeParseException e) {
+            return null;
+        }
     }
 
     static boolean isRetryableCode(int vendorCode) {
@@ -273,10 +329,12 @@ final class CoordinatorExceptions {
         private final String serverMessage;
         private final ErrorSubtype subtype;
         private final boolean retryable;
+        private final Long retryAfterMillis;
 
         CoordinatorTimeoutException(
                 String message, String sqlState, int vendorCode,
-                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype,
+                boolean retryable, Long retryAfterMillis
         ) {
             super(message, sqlState, vendorCode);
             this.httpStatus = httpStatus;
@@ -284,6 +342,7 @@ final class CoordinatorExceptions {
             this.serverMessage = serverMessage;
             this.subtype = subtype;
             this.retryable = retryable;
+            this.retryAfterMillis = retryAfterMillis;
         }
 
         CoordinatorTimeoutException(String message, String sqlState, ErrorSubtype subtype, Throwable cause) {
@@ -293,6 +352,7 @@ final class CoordinatorExceptions {
             this.serverMessage = message == null ? "" : message;
             this.subtype = subtype;
             this.retryable = false;
+            this.retryAfterMillis = null;
         }
 
         @Override public ErrorSubtype errorSubtype() { return subtype; }
@@ -300,6 +360,7 @@ final class CoordinatorExceptions {
         @Override public String getErrorName() { return errorName; }
         @Override public String getServerMessage() { return serverMessage; }
         @Override public boolean isRetryable() { return retryable; }
+        @Override public Long getRetryAfterMillis() { return retryAfterMillis; }
     }
 
     private static final class CoordinatorTransientConnectionException
@@ -310,10 +371,12 @@ final class CoordinatorExceptions {
         private final String serverMessage;
         private final ErrorSubtype subtype;
         private final boolean retryable;
+        private final Long retryAfterMillis;
 
         CoordinatorTransientConnectionException(
                 String message, String sqlState, int vendorCode,
-                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype,
+                boolean retryable, Long retryAfterMillis
         ) {
             super(message, sqlState, vendorCode);
             this.httpStatus = httpStatus;
@@ -321,6 +384,7 @@ final class CoordinatorExceptions {
             this.serverMessage = serverMessage;
             this.subtype = subtype;
             this.retryable = retryable;
+            this.retryAfterMillis = retryAfterMillis;
         }
 
         @Override public ErrorSubtype errorSubtype() { return subtype; }
@@ -328,6 +392,7 @@ final class CoordinatorExceptions {
         @Override public String getErrorName() { return errorName; }
         @Override public String getServerMessage() { return serverMessage; }
         @Override public boolean isRetryable() { return retryable; }
+        @Override public Long getRetryAfterMillis() { return retryAfterMillis; }
     }
 
     private static final class CoordinatorNonTransientConnectionException
@@ -338,10 +403,12 @@ final class CoordinatorExceptions {
         private final String serverMessage;
         private final ErrorSubtype subtype;
         private final boolean retryable;
+        private final Long retryAfterMillis;
 
         CoordinatorNonTransientConnectionException(
                 String message, String sqlState, int vendorCode,
-                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype,
+                boolean retryable, Long retryAfterMillis
         ) {
             super(message, sqlState, vendorCode);
             this.httpStatus = httpStatus;
@@ -349,6 +416,7 @@ final class CoordinatorExceptions {
             this.serverMessage = serverMessage;
             this.subtype = subtype;
             this.retryable = retryable;
+            this.retryAfterMillis = retryAfterMillis;
         }
 
         CoordinatorNonTransientConnectionException(
@@ -360,6 +428,7 @@ final class CoordinatorExceptions {
             this.serverMessage = message == null ? "" : message;
             this.subtype = subtype;
             this.retryable = false;
+            this.retryAfterMillis = null;
         }
 
         @Override public ErrorSubtype errorSubtype() { return subtype; }
@@ -367,6 +436,7 @@ final class CoordinatorExceptions {
         @Override public String getErrorName() { return errorName; }
         @Override public String getServerMessage() { return serverMessage; }
         @Override public boolean isRetryable() { return retryable; }
+        @Override public Long getRetryAfterMillis() { return retryAfterMillis; }
     }
 
     private static final class CoordinatorTransactionRollbackException
@@ -377,10 +447,12 @@ final class CoordinatorExceptions {
         private final String serverMessage;
         private final ErrorSubtype subtype;
         private final boolean retryable;
+        private final Long retryAfterMillis;
 
         CoordinatorTransactionRollbackException(
                 String message, String sqlState, int vendorCode,
-                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype,
+                boolean retryable, Long retryAfterMillis
         ) {
             super(message, sqlState, vendorCode);
             this.httpStatus = httpStatus;
@@ -388,6 +460,7 @@ final class CoordinatorExceptions {
             this.serverMessage = serverMessage;
             this.subtype = subtype;
             this.retryable = retryable;
+            this.retryAfterMillis = retryAfterMillis;
         }
 
         @Override public ErrorSubtype errorSubtype() { return subtype; }
@@ -395,6 +468,7 @@ final class CoordinatorExceptions {
         @Override public String getErrorName() { return errorName; }
         @Override public String getServerMessage() { return serverMessage; }
         @Override public boolean isRetryable() { return retryable; }
+        @Override public Long getRetryAfterMillis() { return retryAfterMillis; }
     }
 
     private static final class CoordinatorIntegrityConstraintViolationException
@@ -405,10 +479,12 @@ final class CoordinatorExceptions {
         private final String serverMessage;
         private final ErrorSubtype subtype;
         private final boolean retryable;
+        private final Long retryAfterMillis;
 
         CoordinatorIntegrityConstraintViolationException(
                 String message, String sqlState, int vendorCode,
-                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype,
+                boolean retryable, Long retryAfterMillis
         ) {
             super(message, sqlState, vendorCode);
             this.httpStatus = httpStatus;
@@ -416,6 +492,7 @@ final class CoordinatorExceptions {
             this.serverMessage = serverMessage;
             this.subtype = subtype;
             this.retryable = retryable;
+            this.retryAfterMillis = retryAfterMillis;
         }
 
         @Override public ErrorSubtype errorSubtype() { return subtype; }
@@ -423,6 +500,7 @@ final class CoordinatorExceptions {
         @Override public String getErrorName() { return errorName; }
         @Override public String getServerMessage() { return serverMessage; }
         @Override public boolean isRetryable() { return retryable; }
+        @Override public Long getRetryAfterMillis() { return retryAfterMillis; }
     }
 
     private static final class CoordinatorSyntaxErrorException
@@ -433,10 +511,12 @@ final class CoordinatorExceptions {
         private final String serverMessage;
         private final ErrorSubtype subtype;
         private final boolean retryable;
+        private final Long retryAfterMillis;
 
         CoordinatorSyntaxErrorException(
                 String message, String sqlState, int vendorCode,
-                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype, boolean retryable
+                int httpStatus, String errorName, String serverMessage, ErrorSubtype subtype,
+                boolean retryable, Long retryAfterMillis
         ) {
             super(message, sqlState, vendorCode);
             this.httpStatus = httpStatus;
@@ -444,6 +524,7 @@ final class CoordinatorExceptions {
             this.serverMessage = serverMessage;
             this.subtype = subtype;
             this.retryable = retryable;
+            this.retryAfterMillis = retryAfterMillis;
         }
 
         @Override public ErrorSubtype errorSubtype() { return subtype; }
@@ -451,6 +532,7 @@ final class CoordinatorExceptions {
         @Override public String getErrorName() { return errorName; }
         @Override public String getServerMessage() { return serverMessage; }
         @Override public boolean isRetryable() { return retryable; }
+        @Override public Long getRetryAfterMillis() { return retryAfterMillis; }
     }
 
     private static final class CoordinatorFeatureNotSupportedException
@@ -468,5 +550,6 @@ final class CoordinatorExceptions {
         @Override public String getErrorName() { return ""; }
         @Override public String getServerMessage() { return serverMessage; }
         @Override public boolean isRetryable() { return false; }
+        @Override public Long getRetryAfterMillis() { return null; }
     }
 }

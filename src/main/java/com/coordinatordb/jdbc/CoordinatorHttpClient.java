@@ -120,7 +120,8 @@ final class CoordinatorHttpClient {
                     String message = trimmed.isEmpty() ? "Ok." : trimmed;
                     return new PingResult(true, message, latency, config.endpointBaseUrl(idx));
                 }
-                lastErr = CoordinatorExceptions.fromHttpError(status, resp.body());
+                String retryAfter = resp.headers().firstValue("Retry-After").orElse(null);
+                lastErr = CoordinatorExceptions.fromHttpError(status, resp.body(), retryAfter);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new SQLException("Ping interrupted", "57014", e);
@@ -328,7 +329,8 @@ final class CoordinatorHttpClient {
         } catch (IOException e) {
             errorBody = "HTTP error " + status + " (failed to read error body: " + e.getMessage() + ")";
         }
-        throw CoordinatorExceptions.fromHttpError(status, errorBody);
+        String retryAfter = response.headers().firstValue("Retry-After").orElse(null);
+        throw CoordinatorExceptions.fromHttpError(status, errorBody, retryAfter);
     }
 
     private static boolean isPreConnectFailure(Throwable err) {
