@@ -31,7 +31,7 @@ jobs:
                     .[]
                     | select((.draft | not) and (.prerelease | not))
                     | select(
-                        (.assets | map(.name) | index("coordinator-db-x86_64-unknown-linux-gnu.tar.gz")) != null
+                        (.assets | map(.name) | index("coordinatordb-x86_64-unknown-linux-gnu.tar.gz")) != null
                         and (.assets | map(.name) | index("SHA256SUMS.txt")) != null
                       )
                     | .tag_name
@@ -42,9 +42,9 @@ jobs:
             echo "Installing CoordinatorDB release ${release_tag}"
             curl -fsSL https://coordinatordb.com/install | COORDINATORDB_VERSION="$release_tag" bash
           fi
-          chmod +x ./coordinator-db
-          ./coordinator-db --version
-          if bash .github/scripts/probe-http-sessions.sh ./coordinator-db; then
+          chmod +x ./coordinatordb
+          ./coordinatordb --version
+          if bash .github/scripts/probe-http-sessions.sh ./coordinatordb; then
             echo "use_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "use_release=false" >> "$GITHUB_OUTPUT"
@@ -59,8 +59,8 @@ jobs:
         if: steps.release-probe.outputs.use_release != 'true'
         uses: actions/cache@v6
         with:
-          path: coordinator-db-main
-          key: coordinator-db-linux-x86_64-${{ steps.release-probe.outputs.main_sha }}
+          path: coordinatordb-main
+          key: coordinatordb-linux-x86_64-${{ steps.release-probe.outputs.main_sha }}
 
       - name: Fetch CoordinatorDB main source
         if: steps.release-probe.outputs.use_release != 'true' && steps.server-cache.outputs.cache-hit != 'true'
@@ -91,23 +91,23 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --manifest-path server-src/Cargo.toml -p coordinator-cli
-          cp server-src/target/debug/coordinator-db ./coordinator-db-main
-          chmod +x ./coordinator-db-main
+          cp server-src/target/debug/coordinatordb ./coordinatordb-main
+          chmod +x ./coordinatordb-main
 
       - name: Verify fallback CoordinatorDB binary
         if: steps.release-probe.outputs.use_release != 'true'
         run: |
           set -euo pipefail
-          cp ./coordinator-db-main ./coordinator-db
-          chmod +x ./coordinator-db
-          ./coordinator-db --version
-          bash .github/scripts/probe-http-sessions.sh ./coordinator-db
+          cp ./coordinatordb-main ./coordinatordb
+          chmod +x ./coordinatordb
+          ./coordinatordb --version
+          bash .github/scripts/probe-http-sessions.sh ./coordinatordb
 
       - name: Upload CoordinatorDB binary for test matrix
         uses: actions/upload-artifact@v7
         with:
-          name: coordinator-db-linux-x86_64
-          path: coordinator-db
+          name: coordinatordb-linux-x86_64
+          path: coordinatordb
           retention-days: 1
 
   test:
@@ -133,13 +133,13 @@ jobs:
       - name: Download CoordinatorDB binary for live integration tests
         uses: actions/download-artifact@v8
         with:
-          name: coordinator-db-linux-x86_64
+          name: coordinatordb-linux-x86_64
 
       - name: Verify CoordinatorDB binary
         run: |
           set -euo pipefail
-          chmod +x ./coordinator-db
-          ./coordinator-db --version
+          chmod +x ./coordinatordb
+          ./coordinatordb --version
 
       - name: Run unit and live integration tests & build JAR
         run: |
@@ -154,7 +154,7 @@ jobs:
               data = json.load(open(p, encoding="utf-8"))
               assert data.get("spec_version"), f"{p} missing spec_version"
           '
-          ./mvnw -B clean package -Dcoordinatordb.binary="$PWD/coordinator-db"
+          ./mvnw -B clean package -Dcoordinatordb.binary="$PWD/coordinatordb"
 
       - name: Verify packaged JAR contents
         run: |

@@ -212,6 +212,22 @@
       "expected_retryable": true
     },
     {
+      "http_status": 403,
+      "body": "CoordinatorDB::Exception [code=5013 name=ACCOUNT_DISABLED]: User account is disabled",
+      "expected_code": 5013,
+      "expected_name": "ACCOUNT_DISABLED",
+      "expected_message": "User account is disabled",
+      "expected_retryable": false
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=6011 name=TOO_MANY_BACKUPS]: Too many concurrent backup jobs",
+      "expected_code": 6011,
+      "expected_name": "TOO_MANY_BACKUPS",
+      "expected_message": "Too many concurrent backup jobs",
+      "expected_retryable": true
+    },
+    {
       "http_status": 502,
       "body": "Bad Gateway",
       "expected_code": 0,
@@ -247,6 +263,13 @@
       "body": "CoordinatorDB::Exception [code=1106 name=ACCESS_DENIED]: Not enough privileges",
       "expected_code": 1106,
       "expected_name": "ACCESS_DENIED",
+      "expected_subtype": "permission"
+    },
+    {
+      "http_status": 403,
+      "body": "CoordinatorDB::Exception [code=5013 name=ACCOUNT_DISABLED]: User account is disabled",
+      "expected_code": 5013,
+      "expected_name": "ACCOUNT_DISABLED",
       "expected_subtype": "permission"
     },
     {
@@ -289,6 +312,13 @@
       "body": "CoordinatorDB::Exception [code=6005 name=TIMEOUT_EXCEEDED]: Query timed out",
       "expected_code": 6005,
       "expected_name": "TIMEOUT_EXCEEDED",
+      "expected_subtype": "rate_limit"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=6011 name=TOO_MANY_BACKUPS]: Too many concurrent backup jobs",
+      "expected_code": 6011,
+      "expected_name": "TOO_MANY_BACKUPS",
       "expected_subtype": "rate_limit"
     },
     {

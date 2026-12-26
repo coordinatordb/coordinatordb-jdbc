@@ -11,8 +11,8 @@ Thank you for your interest in contributing to `coordinatordb-jdbc`!
 ## Local Development
 
 ```bash
-# Run unit tests (and live integration tests if coordinator-db is present)
-./mvnw test -Dcoordinatordb.binary=/path/to/coordinator-db
+# Run unit tests (and live integration tests if coordinatordb is present)
+./mvnw test -Dcoordinatordb.binary=/path/to/coordinatordb
 
 # Build JAR, sources JAR, and javadoc JAR
 ./mvnw clean package
@@ -20,6 +20,6 @@ Thank you for your interest in contributing to `coordinatordb-jdbc`!
 
 ## Pull Request Checklist
 
-- [ ] `./mvnw clean package -Dcoordinatordb.binary=/path/to/coordinator-db` passes with zero warnings and zero test failures
+- [ ] `./mvnw clean package -Dcoordinatordb.binary=/path/to/coordinatordb` passes with zero warnings and zero test failures
 - [ ] New behavior is covered by unit and/or live integration tests
 - [ ] `README.md` and `CHANGELOG.md` are updated for user-facing changes

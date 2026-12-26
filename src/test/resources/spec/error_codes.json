@@ -795,6 +795,83 @@
       "retryable": false
     },
     {
+      "code": 1131,
+      "name": "BACKUP_ALREADY_EXISTS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1132,
+      "name": "BACKUP_NOT_FOUND",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1133,
+      "name": "BACKUP_TABLE_NOT_EMPTY",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1134,
+      "name": "BACKUP_DESTINATION_NOT_ALLOWED",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1135,
+      "name": "BACKUP_SCHEMA_MISMATCH",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1136,
+      "name": "USER_ALREADY_EXISTS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1137,
+      "name": "UNKNOWN_USER",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1138,
+      "name": "ROLE_ALREADY_EXISTS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1139,
+      "name": "UNKNOWN_ROLE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1140,
+      "name": "ROLE_CYCLE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1142,
+      "name": "INVALID_ACCESS_OPERATION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
       "code": 2000,
       "name": "FORMAT_ERROR",
       "category": "format",
@@ -818,6 +895,13 @@
     {
       "code": 2003,
       "name": "TOO_MANY_UNEXPECTED_DATA_PARTS",
+      "category": "format",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 2004,
+      "name": "BACKUP_CORRUPTED",
       "category": "format",
       "http_status": 400,
       "retryable": false
@@ -924,7 +1008,7 @@
       "code": 5006,
       "name": "REQUEST_TOO_LARGE",
       "category": "server",
-      "http_status": 400,
+      "http_status": 413,
       "retryable": false
     },
     {
@@ -967,6 +1051,13 @@
       "name": "DISTRIBUTED_TX_OUTCOME_UNKNOWN",
       "category": "server",
       "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 5013,
+      "name": "ACCOUNT_DISABLED",
+      "category": "server",
+      "http_status": 403,
       "retryable": false
     },
     {
@@ -1031,6 +1122,20 @@
       "category": "resource_limit",
       "http_status": 504,
       "retryable": false
+    },
+    {
+      "code": 6010,
+      "name": "BACKUP_WAS_CANCELLED",
+      "category": "resource_limit",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 6011,
+      "name": "TOO_MANY_BACKUPS",
+      "category": "resource_limit",
+      "http_status": 400,
+      "retryable": true
     }
   ]
 }

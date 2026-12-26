@@ -16,7 +16,6 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Date;
@@ -57,8 +56,8 @@ import static org.junit.jupiter.api.Assertions.*;
  * <p>Resolves the server in order:
  * <ol>
  *   <li>{@code -Dcoordinatordb.http.url=http://127.0.0.1:24702} (external server, e.g. CI container)</li>
- *   <li>{@code -Dcoordinatordb.binary=/path/to/coordinator-db} (spawns ephemeral local server)</li>
- *   <li>Local sibling workspace build {@code ../database/target/release/coordinator-db}</li>
+ *   <li>{@code -Dcoordinatordb.binary=/path/to/coordinatordb} (spawns ephemeral local server)</li>
+ *   <li>Local sibling workspace build {@code ../database/target/release/coordinatordb}</li>
  * </ol>
  */
 class CoordinatorLiveIntegrationTest {
@@ -80,7 +79,7 @@ class CoordinatorLiveIntegrationTest {
         }
 
         binaryPath = resolveLocalBinary();
-        Assumptions.assumeTrue(binaryPath != null, "No coordinator-db binary or coordinatordb.http.url configured");
+        Assumptions.assumeTrue(binaryPath != null, "No coordinatordb binary or coordinatordb.http.url configured");
 
         int tcpPort = freePort();
         int httpPort = freePort();
@@ -526,8 +525,8 @@ class CoordinatorLiveIntegrationTest {
     }
 
     @Test
-    void supportsHttpBasicAuthenticationWithUsersXml() throws Exception {
-        Assumptions.assumeTrue(binaryPath != null, "Auth test requires local coordinator-db binary");
+    void supportsHttpBasicAuthenticationWithSqlRbac() throws Exception {
+        Assumptions.assumeTrue(binaryPath != null, "Auth test requires local coordinatordb binary");
 
         int tcpPort = freePort();
         int httpPort = freePort();
@@ -535,20 +534,6 @@ class CoordinatorLiveIntegrationTest {
         Process authProc = null;
         try {
             String password = "s3cr3t-password!";
-            String sha256 = sha256Hex(password);
-            Path usersFile = authDir.resolve("users.xml");
-            Files.writeString(usersFile,
-                    "<coordinator>\n"
-                            + "  <users>\n"
-                            + "    <user>\n"
-                            + "      <name>analyst</name>\n"
-                            + "      <password_sha256>" + sha256 + "</password_sha256>\n"
-                            + "      <admin>true</admin>\n"
-                            + "    </user>\n"
-                            + "  </users>\n"
-                            + "</coordinator>\n",
-                    StandardCharsets.UTF_8);
-
             Path configFile = authDir.resolve("config.xml");
             Files.writeString(configFile,
                     "<coordinator>\n"
@@ -560,13 +545,16 @@ class CoordinatorLiveIntegrationTest {
                             + "</coordinator>\n",
                     StandardCharsets.UTF_8);
 
-            authProc = new ProcessBuilder(
+            ProcessBuilder pb = new ProcessBuilder(
                     binaryPath.toString(),
                     "serve",
                     "--path", authDir.toString(),
                     "--addr", "127.0.0.1:" + tcpPort,
                     "--config", configFile.toString()
-            ).redirectErrorStream(true).start();
+            ).redirectErrorStream(true);
+            pb.environment().put("COORDINATORDB_ADMIN_USER", "analyst");
+            pb.environment().put("COORDINATORDB_ADMIN_PASSWORD", password);
+            authProc = pb.start();
 
             waitForPing("127.0.0.1", httpPort);
 
@@ -578,7 +566,7 @@ class CoordinatorLiveIntegrationTest {
             goodProps.setProperty("password", password);
             try (Connection conn = DriverManager.getConnection(url, goodProps);
                  Statement stmt = conn.createStatement();
-                 ResultSet rs = stmt.executeQuery("SELECT 'ok' AS status")) {
+                 ResultSet rs = stmt.executeQuery("SELECT 'ok' AS status, current_user() AS who")) {
                 assertTrue(conn.isValid(5));
                 PingResult pingRes = conn.unwrap(CoordinatorConnection.class).ping(5);
                 assertTrue(pingRes.isOk());
@@ -587,6 +575,27 @@ class CoordinatorLiveIntegrationTest {
                 assertEquals("http://127.0.0.1:" + httpPort, pingRes.getEndpoint());
                 assertTrue(rs.next());
                 assertEquals("ok", rs.getString(1));
+                assertEquals("analyst", rs.getString(2));
+            }
+
+            // Create a disabled user via SQL RBAC to verify ACCOUNT_DISABLED (5013 / HTTP 403)
+            try (Connection conn = DriverManager.getConnection(url, goodProps);
+                 Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("CREATE USER locked_user WITH PASSWORD 'locked-pw'");
+                stmt.executeUpdate("ALTER USER locked_user DISABLE");
+            }
+
+            Properties disabledProps = new Properties();
+            disabledProps.setProperty("user", "locked_user");
+            disabledProps.setProperty("password", "locked-pw");
+            try (Connection conn = DriverManager.getConnection(url, disabledProps);
+                 Statement stmt = conn.createStatement()) {
+                SQLException ex = assertThrows(SQLException.class, () -> stmt.executeQuery("SELECT 1"));
+                assertEquals("42501", ex.getSQLState());
+                assertEquals(CoordinatorExceptions.CODE_ACCOUNT_DISABLED, ex.getErrorCode());
+                assertEquals(403, CoordinatorException.httpStatus(ex));
+                assertEquals(ErrorSubtype.PERMISSION, CoordinatorException.errorSubtype(ex));
+                assertFalse(CoordinatorException.isRetryable(ex));
             }
 
             // Invalid credentials -> 401 / SQLState 28000 / code 5008 (AUTHENTICATION_FAILED)
@@ -926,30 +935,26 @@ class CoordinatorLiveIntegrationTest {
             stmt.executeUpdate("DROP TABLE " + conflictTable);
         }
 
-        // 4. ACCESS_DENIED (1106 / SQLState 42501) on live auth server with non-admin user
+        // 4. ACCESS_DENIED (1106 / SQLState 42501) on live auth server with SQL RBAC role & non-admin user
         if (binaryPath != null) {
             int tcpPort = freePort();
             int httpPort = freePort();
             Path dir = Files.createTempDirectory("cdb-jdbc-acl-");
             Process proc = null;
             try {
-                String sha = sha256Hex("pw123");
-                Files.writeString(dir.resolve("users.xml"),
-                        "<coordinator><users>"
-                                + "<user><name>admin</name><password_sha256>" + sha + "</password_sha256><admin>true</admin></user>"
-                                + "<user><name>limited</name><password_sha256>" + sha + "</password_sha256><admin>false</admin></user>"
-                                + "</users></coordinator>\n",
-                        StandardCharsets.UTF_8);
                 Path cfg = dir.resolve("config.xml");
                 Files.writeString(cfg,
                         "<coordinator><http><enabled>true</enabled><host>127.0.0.1</host><port>" + httpPort + "</port></http></coordinator>\n",
                         StandardCharsets.UTF_8);
-                proc = new ProcessBuilder(
+                ProcessBuilder pb = new ProcessBuilder(
                         binaryPath.toString(), "serve",
                         "--path", dir.toString(),
                         "--addr", "127.0.0.1:" + tcpPort,
                         "--config", cfg.toString()
-                ).redirectErrorStream(true).start();
+                ).redirectErrorStream(true);
+                pb.environment().put("COORDINATORDB_ADMIN_USER", "admin");
+                pb.environment().put("COORDINATORDB_ADMIN_PASSWORD", "pw123");
+                proc = pb.start();
                 waitForPing("127.0.0.1", httpPort);
 
                 String url = "jdbc:coordinatordb://127.0.0.1:" + httpPort + "/default";
@@ -959,6 +964,12 @@ class CoordinatorLiveIntegrationTest {
                 try (Connection admin = DriverManager.getConnection(url, adminProps);
                      Statement s = admin.createStatement()) {
                     s.executeUpdate("CREATE TABLE restricted_tbl (id Int64) ORDER BY id");
+                    s.executeUpdate("CREATE TABLE allowed_tbl (id Int64) ORDER BY id");
+                    s.executeUpdate("INSERT INTO allowed_tbl VALUES (7)");
+                    s.executeUpdate("CREATE ROLE reader_role");
+                    s.executeUpdate("GRANT SELECT ON default.allowed_tbl TO reader_role");
+                    s.executeUpdate("CREATE USER limited WITH PASSWORD 'pw123'");
+                    s.executeUpdate("GRANT reader_role TO limited");
                 }
 
                 Properties limProps = new Properties();
@@ -966,6 +977,10 @@ class CoordinatorLiveIntegrationTest {
                 limProps.setProperty("password", "pw123");
                 try (Connection lim = DriverManager.getConnection(url, limProps);
                      Statement s = lim.createStatement()) {
+                    try (ResultSet rs = s.executeQuery("SELECT id FROM allowed_tbl")) {
+                        assertTrue(rs.next());
+                        assertEquals(7L, rs.getLong(1));
+                    }
                     SQLException denied = assertThrows(SQLException.class, () -> s.executeQuery("SELECT * FROM restricted_tbl"));
                     assertEquals(CoordinatorExceptions.CODE_ACCESS_DENIED, denied.getErrorCode());
                     assertEquals("42501", denied.getSQLState());
@@ -1472,7 +1487,7 @@ class CoordinatorLiveIntegrationTest {
                 return p;
             }
         }
-        Path sibling = Path.of("..", "database", "target", "release", "coordinator-db").toAbsolutePath().normalize();
+        Path sibling = Path.of("..", "database", "target", "release", "coordinatordb").toAbsolutePath().normalize();
         if (Files.isExecutable(sibling)) {
             return sibling;
         }
@@ -1503,17 +1518,6 @@ class CoordinatorLiveIntegrationTest {
             Thread.sleep(100);
         }
         throw new IllegalStateException("CoordinatorDB HTTP server did not become ready at " + uri);
-    }
-
-    private static String sha256Hex(String input) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
-        StringBuilder sb = new StringBuilder(digest.length * 2);
-        for (byte b : digest) {
-            sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
-            sb.append(Character.forDigit(b & 0xF, 16));
-        }
-        return sb.toString();
     }
 
     private static void deleteQuietly(Path dir) {

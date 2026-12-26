@@ -28,7 +28,7 @@ Connect **JetBrains DataGrip**, **DBeaver**, **Apache Spark**, **Tableau**, **Me
 - **O(1)-memory streaming results** — streams rows lazily over `tsv_with_column_names_and_types` with exact `NULL`, escape, `Decimal` scale, `DateTime64`, `UInt64`, and `NaN`/`Inf` handling.
 - **Real ACID transactions & savepoints** — full JDBC `setAutoCommit(false)`, `commit()`, `rollback()`, `Savepoint`, and `READ ONLY` transactions backed by CoordinatorDB's stateful HTTP sessions and MVCC Snapshot Isolation (`TRANSACTION_REPEATABLE_READ`), ready for Spring `@Transactional`, Flyway, Liquibase, and DataGrip manual-tx mode.
 - **Fast batch inserts** — automatically coalesces `PreparedStatement` `INSERT INTO ... VALUES (?, ...)` batches into multi-row inserts to avoid `TOO_MANY_PARTS` on `MergeColumns` tables.
-- **Security built in** — supports HTTP Basic authentication (`users.xml`), HTTPS reverse proxies, custom PEM CA bundles (`sslCa`), and `readOnly=true` enforcement via HTTP `GET`.
+- **Security built in** — supports HTTP Basic authentication with SQL RBAC (`CREATE USER`, `CREATE ROLE`, `GRANT`), HTTPS reverse proxies, custom PEM CA bundles (`sslCa`), and `readOnly=true` enforcement via HTTP `GET`.
 
 ---
 
@@ -173,7 +173,7 @@ jdbc:coordinatordb:https://host[:port][/database][?key=value&...]
 
 | Property | Alias | Default | Description |
 | --- | --- | --- | --- |
-| `user` | `username` | *(empty)* | Username for HTTP Basic authentication (`users.xml`). |
+| `user` | `username` | *(empty)* | Username for HTTP Basic authentication (SQL RBAC user). |
 | `password` | — | *(empty)* | Password for HTTP Basic authentication. |
 | `database` | `db` | `default` | Target database (overrides URL path segment). |
 | `ssl` | `tls` | `false` (`true` for `https://`) | Enable HTTPS (default port `443` when omitted; HTTP defaults to `24702`). |
@@ -217,11 +217,11 @@ jdbc:coordinatordb:https://host[:port][/database][?key=value&...]
 Requires Java 11 or newer (Maven Wrapper `./mvnw` is included):
 
 ```bash
-# Run unit tests (and live integration tests if coordinator-db is available)
+# Run unit tests (and live integration tests if coordinatordb is available)
 ./mvnw test
 
-# Run integration tests against a specific coordinator-db binary
-./mvnw test -Dcoordinatordb.binary=/path/to/coordinator-db
+# Run integration tests against a specific coordinatordb binary
+./mvnw test -Dcoordinatordb.binary=/path/to/coordinatordb
 
 # Run integration tests against an already running CoordinatorDB HTTP server
 ./mvnw test -Dcoordinatordb.http.url=http://127.0.0.1:24702

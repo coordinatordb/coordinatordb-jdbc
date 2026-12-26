@@ -49,6 +49,7 @@ public enum ErrorSubtype {
         // 2. permission
         if (errorCode == CoordinatorExceptions.CODE_READ_ONLY
                 || errorCode == CoordinatorExceptions.CODE_ACCESS_DENIED
+                || errorCode == CoordinatorExceptions.CODE_ACCOUNT_DISABLED
                 || httpStatus == 403) {
             return PERMISSION;
         }

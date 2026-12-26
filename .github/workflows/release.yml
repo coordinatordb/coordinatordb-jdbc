@@ -50,9 +50,9 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL https://coordinatordb.com/install | bash
-          chmod +x ./coordinator-db
-          ./coordinator-db --version
-          if bash .github/scripts/probe-http-sessions.sh ./coordinator-db; then
+          chmod +x ./coordinatordb
+          ./coordinatordb --version
+          if bash .github/scripts/probe-http-sessions.sh ./coordinatordb; then
             echo "use_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "use_release=false" >> "$GITHUB_OUTPUT"
@@ -67,8 +67,8 @@ jobs:
         if: steps.release-probe.outputs.use_release != 'true'
         uses: actions/cache@v6
         with:
-          path: coordinator-db-main
-          key: coordinator-db-linux-x86_64-${{ steps.release-probe.outputs.main_sha }}
+          path: coordinatordb-main
+          key: coordinatordb-linux-x86_64-${{ steps.release-probe.outputs.main_sha }}
 
       - name: Fetch CoordinatorDB main source
         if: steps.release-probe.outputs.use_release != 'true' && steps.server-cache.outputs.cache-hit != 'true'
@@ -99,17 +99,17 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --manifest-path server-src/Cargo.toml -p coordinator-cli
-          cp server-src/target/debug/coordinator-db ./coordinator-db-main
-          chmod +x ./coordinator-db-main
+          cp server-src/target/debug/coordinatordb ./coordinatordb-main
+          chmod +x ./coordinatordb-main
 
       - name: Verify fallback CoordinatorDB binary
         if: steps.release-probe.outputs.use_release != 'true'
         run: |
           set -euo pipefail
-          cp ./coordinator-db-main ./coordinator-db
-          chmod +x ./coordinator-db
-          ./coordinator-db --version
-          bash .github/scripts/probe-http-sessions.sh ./coordinator-db
+          cp ./coordinatordb-main ./coordinatordb
+          chmod +x ./coordinatordb
+          ./coordinatordb --version
+          bash .github/scripts/probe-http-sessions.sh ./coordinatordb
 
       - name: Align pom.xml version with release tag
         env:
@@ -121,7 +121,7 @@ jobs:
       - name: Test and package JDBC JARs
         run: |
           set -euo pipefail
-          ./mvnw -B clean package -Dcoordinatordb.binary="$PWD/coordinator-db"
+          ./mvnw -B clean package -Dcoordinatordb.binary="$PWD/coordinatordb"
 
       - name: Prepare release artifacts and checksums
         env:

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Probes whether a coordinator-db binary supports stateful HTTP sessions (session_id).
+# Probes whether a coordinatordb binary supports stateful HTTP sessions (session_id).
 # Exits 0 if supported, 1 if unsupported (older server), or 2 on unexpected startup failure.
 
-binary="${1:?usage: probe-http-sessions.sh <path-to-coordinator-db>}"
+binary="${1:?usage: probe-http-sessions.sh <path-to-coordinatordb>}"
 
 tmpdir="$(mktemp -d)"
 mkdir -p "$tmpdir/data"
@@ -46,7 +46,7 @@ server_pid=$!
 ready=false
 for _ in $(seq 1 100); do
   if ! kill -0 "$server_pid" 2>/dev/null; then
-    echo "coordinator-db exited unexpectedly during probe:" >&2
+    echo "coordinatordb exited unexpectedly during probe:" >&2
     cat "$tmpdir/server.log" >&2
     exit 2
   fi
@@ -58,7 +58,7 @@ for _ in $(seq 1 100); do
 done
 
 if [ "$ready" != "true" ]; then
-  echo "coordinator-db did not become ready on port ${http_port}:" >&2
+  echo "coordinatordb did not become ready on port ${http_port}:" >&2
   cat "$tmpdir/server.log" >&2
   exit 2
 fi

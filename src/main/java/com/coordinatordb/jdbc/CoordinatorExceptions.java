@@ -47,6 +47,18 @@ final class CoordinatorExceptions {
     static final int CODE_CONCURRENT_DDL = 1108;
     static final int CODE_TRANSACTION_CONFLICT = 1110;
     static final int CODE_UNKNOWN_SAVEPOINT = 1111;
+    static final int CODE_BACKUP_ALREADY_EXISTS = 1131;
+    static final int CODE_BACKUP_NOT_FOUND = 1132;
+    static final int CODE_BACKUP_TABLE_NOT_EMPTY = 1133;
+    static final int CODE_BACKUP_DESTINATION_NOT_ALLOWED = 1134;
+    static final int CODE_BACKUP_SCHEMA_MISMATCH = 1135;
+    static final int CODE_USER_ALREADY_EXISTS = 1136;
+    static final int CODE_UNKNOWN_USER = 1137;
+    static final int CODE_ROLE_ALREADY_EXISTS = 1138;
+    static final int CODE_UNKNOWN_ROLE = 1139;
+    static final int CODE_ROLE_CYCLE = 1140;
+    static final int CODE_INVALID_ACCESS_OPERATION = 1142;
+    static final int CODE_BACKUP_CORRUPTED = 2004;
     static final int CODE_CONSTRAINT_VIOLATION = 4000;
     static final int CODE_CHECK_VIOLATION = 4004;
     static final int CODE_UNIQUE_VIOLATION = 4005;
@@ -56,6 +68,7 @@ final class CoordinatorExceptions {
     static final int CODE_NO_METASTORE_QUORUM = 5009;
     static final int CODE_NOT_METASTORE_LEADER = 5010;
     static final int CODE_SHARD_FAILOVER_IN_PROGRESS = 5011;
+    static final int CODE_ACCOUNT_DISABLED = 5013;
     static final int CODE_QUERY_MEMORY_LIMIT_EXCEEDED = 6001;
     static final int CODE_SERVER_MEMORY_LIMIT_EXCEEDED = 6002;
     static final int CODE_TOO_MANY_QUERIES = 6003;
@@ -64,6 +77,8 @@ final class CoordinatorExceptions {
     static final int CODE_QUERY_WAS_CANCELLED = 6007;
     static final int CODE_ASYNC_INSERT_QUEUE_FULL = 6008;
     static final int CODE_ASYNC_INSERT_TIMEOUT = 6009;
+    static final int CODE_BACKUP_WAS_CANCELLED = 6010;
+    static final int CODE_TOO_MANY_BACKUPS = 6011;
 
     interface ErrorMetadata {
         ErrorSubtype errorSubtype();
@@ -129,7 +144,8 @@ final class CoordinatorExceptions {
         if (statusCode == 503
                 || vendorCode == CODE_TOO_MANY_QUERIES
                 || vendorCode == CODE_TOO_MANY_CONNECTIONS
-                || vendorCode == CODE_ASYNC_INSERT_QUEUE_FULL) {
+                || vendorCode == CODE_ASYNC_INSERT_QUEUE_FULL
+                || vendorCode == CODE_TOO_MANY_BACKUPS) {
             return new CoordinatorTransientConnectionException(
                     message, sqlState, vendorCode, statusCode, errorName, serverMessage, subtype, retryable, retryAfterMillis);
         }
@@ -196,6 +212,7 @@ final class CoordinatorExceptions {
             case CODE_TOO_MANY_QUERIES:
             case CODE_TOO_MANY_CONNECTIONS:
             case CODE_TIMEOUT_EXCEEDED:
+            case CODE_TOO_MANY_BACKUPS:
                 return true;
             default:
                 return false;
@@ -261,6 +278,7 @@ final class CoordinatorExceptions {
                 return "28000";
             case CODE_ACCESS_DENIED:
             case CODE_READ_ONLY:
+            case CODE_ACCOUNT_DISABLED:
                 return "42501";
             case CODE_TRANSACTION_CONFLICT:
                 return "40001";
@@ -280,10 +298,12 @@ final class CoordinatorExceptions {
             case CODE_TIMEOUT_EXCEEDED:
             case CODE_QUERY_WAS_CANCELLED:
             case CODE_ASYNC_INSERT_TIMEOUT:
+            case CODE_BACKUP_WAS_CANCELLED:
                 return "57014";
             case CODE_TOO_MANY_CONNECTIONS:
             case CODE_TOO_MANY_QUERIES:
             case CODE_ASYNC_INSERT_QUEUE_FULL:
+            case CODE_TOO_MANY_BACKUPS:
                 return "53300";
             case CODE_UNSUPPORTED_FEATURE:
                 return "0A000";

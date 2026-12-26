@@ -308,10 +308,10 @@ class CoordinatorContractConformanceTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void parsesAll147ServerErrorCodesAnd23FormatsFromSpec() throws Exception {
+    void parsesAll162ServerErrorCodesAnd23FormatsFromSpec() throws Exception {
         Map<String, Object> errSpec = (Map<String, Object>) parseJson(loadSpec("error_codes.json"));
         List<Object> codes = (List<Object>) errSpec.get("codes");
-        assertEquals(147, codes.size());
+        assertEquals(162, codes.size());
         for (Object item : codes) {
             Map<String, Object> entry = (Map<String, Object>) item;
             int code = ((Number) entry.get("code")).intValue();

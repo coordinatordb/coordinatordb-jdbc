@@ -88,11 +88,78 @@ class CoordinatorExceptionsTest {
         assertErrorMapping(400, 4006, "FOREIGN_KEY_VIOLATION", "23503");
         assertErrorMapping(401, 5007, "AUTHENTICATION_REQUIRED", "28000");
         assertErrorMapping(401, 5008, "AUTHENTICATION_FAILED", "28000");
+        assertErrorMapping(403, 5013, "ACCOUNT_DISABLED", "42501");
         assertErrorMapping(400, 6001, "QUERY_MEMORY_LIMIT_EXCEEDED", "53200");
         assertErrorMapping(400, 6002, "SERVER_MEMORY_LIMIT_EXCEEDED", "53200");
         assertErrorMapping(400, 6007, "QUERY_WAS_CANCELLED", "57014");
         assertErrorMapping(503, 6008, "ASYNC_INSERT_QUEUE_FULL", "53300");
         assertErrorMapping(504, 6009, "ASYNC_INSERT_TIMEOUT", "57014");
+        assertErrorMapping(400, 6010, "BACKUP_WAS_CANCELLED", "57014");
+        assertErrorMapping(503, 6011, "TOO_MANY_BACKUPS", "53300");
+        assertErrorMapping(400, 6011, "TOO_MANY_BACKUPS", "53300");
+    }
+
+    @Test
+    void mapsCoordinatorDb0139BackupAndRbacErrorCodes() {
+        SQLException accountDisabled = CoordinatorExceptions.fromHttpError(
+                403,
+                "CoordinatorDB::Exception [code=5013 name=ACCOUNT_DISABLED]: User account is disabled"
+        );
+        assertEquals(CoordinatorExceptions.CODE_ACCOUNT_DISABLED, accountDisabled.getErrorCode());
+        assertEquals("42501", accountDisabled.getSQLState());
+        assertEquals(ErrorSubtype.PERMISSION, CoordinatorException.errorSubtype(accountDisabled));
+        assertEquals(ErrorSubtype.PERMISSION, ErrorSubtype.classifyServerError(5013, 0));
+        assertFalse(CoordinatorException.isRetryable(accountDisabled));
+
+        SQLException tooManyBackups = CoordinatorExceptions.fromHttpError(
+                503,
+                "CoordinatorDB::Exception [code=6011 name=TOO_MANY_BACKUPS]: Too many concurrent backups"
+        );
+        assertInstanceOf(SQLTransientConnectionException.class, tooManyBackups);
+        assertEquals(CoordinatorExceptions.CODE_TOO_MANY_BACKUPS, tooManyBackups.getErrorCode());
+        assertEquals("53300", tooManyBackups.getSQLState());
+        assertEquals(ErrorSubtype.RATE_LIMIT, CoordinatorException.errorSubtype(tooManyBackups));
+        assertTrue(CoordinatorException.isRetryable(tooManyBackups));
+
+        SQLException backupCancelled = CoordinatorExceptions.fromHttpError(
+                400,
+                "CoordinatorDB::Exception [code=6010 name=BACKUP_WAS_CANCELLED]: Backup was cancelled"
+        );
+        assertEquals(CoordinatorExceptions.CODE_BACKUP_WAS_CANCELLED, backupCancelled.getErrorCode());
+        assertEquals("57014", backupCancelled.getSQLState());
+        assertEquals(ErrorSubtype.RATE_LIMIT, CoordinatorException.errorSubtype(backupCancelled));
+        assertFalse(CoordinatorException.isRetryable(backupCancelled));
+
+        SQLException backupCorrupted = CoordinatorExceptions.fromHttpError(
+                400,
+                "CoordinatorDB::Exception [code=2004 name=BACKUP_CORRUPTED]: Corrupt manifest"
+        );
+        assertEquals(CoordinatorExceptions.CODE_BACKUP_CORRUPTED, backupCorrupted.getErrorCode());
+        assertEquals(ErrorSubtype.COORDINATOR, CoordinatorException.errorSubtype(backupCorrupted));
+        assertFalse(CoordinatorException.isRetryable(backupCorrupted));
+
+        int[] sqlCodes = {
+                CoordinatorExceptions.CODE_BACKUP_ALREADY_EXISTS,
+                CoordinatorExceptions.CODE_BACKUP_NOT_FOUND,
+                CoordinatorExceptions.CODE_BACKUP_TABLE_NOT_EMPTY,
+                CoordinatorExceptions.CODE_BACKUP_DESTINATION_NOT_ALLOWED,
+                CoordinatorExceptions.CODE_BACKUP_SCHEMA_MISMATCH,
+                CoordinatorExceptions.CODE_USER_ALREADY_EXISTS,
+                CoordinatorExceptions.CODE_UNKNOWN_USER,
+                CoordinatorExceptions.CODE_ROLE_ALREADY_EXISTS,
+                CoordinatorExceptions.CODE_UNKNOWN_ROLE,
+                CoordinatorExceptions.CODE_ROLE_CYCLE,
+                CoordinatorExceptions.CODE_INVALID_ACCESS_OPERATION
+        };
+        for (int code : sqlCodes) {
+            SQLException ex = CoordinatorExceptions.fromHttpError(
+                    400,
+                    "CoordinatorDB::Exception [code=" + code + " name=TEST_CODE]: detail"
+            );
+            assertEquals(code, ex.getErrorCode());
+            assertEquals(ErrorSubtype.SQL, CoordinatorException.errorSubtype(ex));
+            assertFalse(CoordinatorException.isRetryable(ex));
+        }
     }
 
     @Test
